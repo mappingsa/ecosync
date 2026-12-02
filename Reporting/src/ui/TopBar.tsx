@@ -2,11 +2,15 @@ import type { Backend } from "../data/types";
 import { Icon, Logo } from "./Icon";
 import type { Theme } from "./theme";
 
-export type Tab = "report" | "map";
+export type Tab = "report" | "map" | "projects" | "jobs" | "shares" | "team";
 
 interface Props {
   tab: Tab;
   onTab: ((t: Tab) => void) | null; // null: only the report is available
+  showTeam?: boolean; // owners
+  showShares?: boolean; // owners and editors
+  mapOnly?: boolean; // limited to projects: just the Map
+  org?: { name: string; logoUrl: string | null } | null; // the signed-in organisation
   theme: Theme;
   onTheme: () => void;
   backend: Backend;
@@ -16,19 +20,28 @@ interface Props {
 
 const SOURCE: Record<Backend, string> = { arcgis: "ArcGIS", platform: "EcoSync database" };
 
-export function TopBar({ tab, onTab, theme, onTheme, backend, user, onSignOut }: Props) {
+export function TopBar({ tab, onTab, showTeam, showShares, mapOnly, org, theme, onTheme, backend, user, onSignOut }: Props) {
   return (
     <header className="topbar">
       <div className="brand">
         <Logo />
         <span className="brand-name">EcoSync</span>
-        <span className="brand-sub">Field data</span>
+        <span className="brand-sub">Platform</span>
+        {org && (org.logoUrl || org.name) && (
+          <span className="org-badge" title={org.name}>
+            {org.logoUrl ? <img src={org.logoUrl} alt={org.name} /> : <b>{org.name}</b>}
+          </span>
+        )}
       </div>
 
-      {onTab && (
+      {onTab && !mapOnly && (
         <nav className="seg" aria-label="Views">
-          <button className={tab === "report" ? "on" : ""} onClick={() => onTab("report")}><Icon name="report" size={16} />Report</button>
-          <button className={tab === "map" ? "on" : ""} onClick={() => onTab("map")}><Icon name="map" size={16} />Map</button>
+          <button className={tab === "report" ? "on" : ""} onClick={() => onTab("report")}><Icon name="report" size={16} /><span className="lbl">Report</span></button>
+          <button className={tab === "map" ? "on" : ""} onClick={() => onTab("map")}><Icon name="map" size={16} /><span className="lbl">Map</span></button>
+          {showShares && <button className={tab === "projects" ? "on" : ""} onClick={() => onTab("projects")}><Icon name="layers" size={16} /><span className="lbl">Projects</span></button>}
+          {showShares && <button className={tab === "jobs" ? "on" : ""} onClick={() => onTab("jobs")}><Icon name="table" size={16} /><span className="lbl">Jobs</span></button>}
+          {showShares && <button className={tab === "shares" ? "on" : ""} onClick={() => onTab("shares")}><Icon name="share" size={16} /><span className="lbl">Client maps</span></button>}
+          {showTeam && <button className={tab === "team" ? "on" : ""} onClick={() => onTab("team")}><Icon name="users" size={16} /><span className="lbl">Team</span></button>}
         </nav>
       )}
 

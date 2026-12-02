@@ -7,22 +7,21 @@ function Shell({ children }: { children: ReactNode }) {
   return (
     <main className="signin">
       <div className="signin-card">
-        <div className="signin-brand"><Logo size={40} /><div><b>EcoSync</b><span>Field data and spray reporting</span></div></div>
+        <div className="signin-brand"><Logo size={44} /><div><b>EcoSync <em>Platform</em></b><span>Spray records, maps and reports</span></div></div>
         {children}
       </div>
-      <p className="signin-foot">Data held in Australia (Sydney)</p>
+      <p className="signin-foot">EcoSync by FieldPoint Environmental · data held in Australia</p>
     </main>
   );
 }
 
 interface Props {
-  onArcGIS: () => void;
   onPlatform: (s: Session) => void;
   error: string | null;
 }
 
-/** Sign in to ArcGIS (as now) or to the EcoSync database (trial). */
-export function SignIn({ onArcGIS, onPlatform, error }: Props) {
+/** Sign in to the EcoSync database with email and password. */
+export function SignIn({ onPlatform, error }: Props) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -64,14 +63,12 @@ export function SignIn({ onArcGIS, onPlatform, error }: Props) {
         {err && <p className="error">{err}</p>}
         {msg && <p className="ok">{msg}</p>}
       </form>
-      <div className="or"><span>or</span></div>
-      <button className="ghost wide" onClick={onArcGIS}>Sign in with ArcGIS</button>
     </Shell>
   );
 }
 
 /** After a password-reset link: choose the new password. */
-export function NewPassword({ onDone }: { onDone: (s: Session) => void }) {
+export function NewPassword({ onDone, welcome }: { onDone: (s: Session) => void; welcome?: boolean }) {
   const [password, setPassword] = useState("");
   const [again, setAgain] = useState("");
   const [err, setErr] = useState<string | null>(null);
@@ -90,10 +87,11 @@ export function NewPassword({ onDone }: { onDone: (s: Session) => void }) {
   return (
     <Shell>
       <form className="platform-signin" onSubmit={submit}>
-        <h2>Choose a new password</h2>
-        <label>New password <input type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} required /></label>
+        <h2>{welcome ? "Welcome to EcoSync" : "Choose a new password"}</h2>
+        {welcome && <p className="muted">You've been invited. Choose a password to finish setting up your account.</p>}
+        <label>{welcome ? "Password" : "New password"} <input type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} required /></label>
         <label>Again <input type="password" autoComplete="new-password" value={again} onChange={(e) => setAgain(e.target.value)} required /></label>
-        <button type="submit" className="primary wide">Save password</button>
+        <button type="submit" className="primary wide">{welcome ? "Set password and sign in" : "Save password"}</button>
         {err && <p className="error">{err}</p>}
       </form>
     </Shell>

@@ -24,7 +24,10 @@ REM different USB lead is enough to change it. Tried first, but never the only
 REM one tried - Windows reassigns COM numbers on a whim, and a hard-coded port
 REM that silently stops matching is exactly the kind of thing that wastes an
 REM evening. Pass a port on the command line to override.
-set "DEFAULTPORT=COM3"
+REM Empty on purpose. Auto-detection below finds the board on whichever
+REM port it has today, so naming one here only buys a wasted upload
+REM attempt on the other machine: COM9 on the laptop, COM3 on the desktop.
+set "DEFAULTPORT="
 set "FQBN=esp32:esp32:esp32thing_plus_c"
 REM A SEPARATE FQBN for the upload, so the compile above is provably untouched.
 REM UploadSpeed is a board menu option, not a compile setting - the binary is
@@ -152,6 +155,14 @@ echo ==========================================================
 if defined GOODPORT (
   echo  RESULT: FLASHED OK on !GOODPORT!
   echo.
+  REM Remember it for monitor.bat. Left to itself that script took the first
+  REM COM port arduino-cli listed, which on 1 Dec was COM5 - an unrelated
+  REM device - while the board sat on COM9 and the monitor reported "Serial
+  REM port busy". This script has just PROVEN which port the board is on, so
+  REM it is the one thing in the repo that actually knows.
+  > "%~dp0.last_port" echo !GOODPORT!
+  call :archive
+  echo.
   echo  Next time skip the search with:  flash.bat !GOODPORT!
   echo.
   echo  Then open the Serial Monitor at 115200 and check the build stamp:
@@ -169,6 +180,59 @@ if defined GOODPORT (
   echo ==========================================================
   exit /b 1
 )
+
+REM --------------------------------------------------------------------------
+REM  Keep a copy of exactly what went on the board.
+REM
+REM  Every flash overwrites firmware\ecosync_field\ecosync_field.ino, and that
+REM  was the only copy. So "what changed between the build that worked and the
+REM  one that does not" could not be answered from this repo at all - on 1 Dec
+REM  it came down to whether a copy happened to survive somewhere else, and
+REM  for anything older than a day it did not.
+REM
+REM  Named from the FIRMWARE_BUILD string in the sketch, so the folder matches
+REM  the stamp the unit prints at boot and shows on the dashboard. Flashing the
+REM  same build twice just refreshes the folder.
+REM
+REM  The source lands in git. The .bin files are caught by the *.bin rule in
+REM  .gitignore and stay on this machine, which is the right split: the history
+REM  that answers questions is tracked, and the 1.4 MB images that let you put
+REM  an old build back without a rebuild do not bloat the repo.
+REM --------------------------------------------------------------------------
+:archive
+set "TAGFILE=%TEMP%\fpe_buildtag.txt"
+if exist "%TAGFILE%" del "%TAGFILE%" >nul 2>&1
+REM [char]34 rather than a literal quote: the whole command is already inside
+REM double quotes for cmd, and an inner one would end it early.
+powershell -NoProfile -Command "$q=[char]34; $r=Get-Content -Raw '%SKETCH%\ecosync_field.ino'; $m=[regex]::Match($r,'FIRMWARE_BUILD\s*=\s*'+$q+'([^'+$q+']+)'+$q); $t=if($m.Success){$m.Groups[1].Value}else{''}; $t=($t -replace '[^A-Za-z0-9._-]+','-').Trim('-'); if($t){Set-Content -LiteralPath '%TAGFILE%' -Value $t -NoNewline -Encoding ascii}"
+if not exist "%TAGFILE%" (
+  echo  [WARN] Could not read FIRMWARE_BUILD from the sketch - nothing archived.
+  exit /b 0
+)
+set "BUILDTAG="
+set /p BUILDTAG=<"%TAGFILE%"
+del "%TAGFILE%" >nul 2>&1
+if "!BUILDTAG!"=="" (
+  echo  [WARN] Build stamp came back empty - nothing archived.
+  exit /b 0
+)
+
+set "RELDIR=%ROOT%\releases\!BUILDTAG!"
+if not exist "!RELDIR!" mkdir "!RELDIR!"
+copy /y "%SKETCH%\ecosync_field.ino" "!RELDIR!\ecosync_field.ino" >nul
+for %%F in (ecosync_field.ino.bin ecosync_field.ino.bootloader.bin ecosync_field.ino.partitions.bin boot_app0.bin flash_args) do (
+  if exist "%OUTDIR%\%%F" copy /y "%OUTDIR%\%%F" "!RELDIR!\%%F" >nul
+)
+
+> "!RELDIR!\FLASHED.txt" echo Build : !BUILDTAG!
+>>"!RELDIR!\FLASHED.txt" echo Date  : %DATE% %TIME%
+>>"!RELDIR!\FLASHED.txt" echo Port  : !GOODPORT!
+>>"!RELDIR!\FLASHED.txt" echo FQBN  : %FQBN_UPLOAD%
+>>"!RELDIR!\FLASHED.txt" echo.
+>>"!RELDIR!\FLASHED.txt" echo Put this exact build back without recompiling:
+>>"!RELDIR!\FLASHED.txt" echo   arduino-cli upload --fqbn %FQBN_UPLOAD% --port !GOODPORT! --input-dir "releases\!BUILDTAG!"
+echo  Archived to releases\!BUILDTAG!\
+exit /b 0
 
 :addport
 set "PORTS=%PORTS% %~1"

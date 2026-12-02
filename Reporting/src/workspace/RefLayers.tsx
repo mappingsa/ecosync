@@ -21,11 +21,25 @@ export function ImportCard(p: {
   onChange: (i: number, v: Partial<PendingLayer>) => void;
   onSave: () => void;
   onCancel: () => void;
+  /** owners can make an editable layer instead of a view-only one */
+  editable?: { on: boolean; allowed: boolean; project: string | null; onChange: (on: boolean) => void };
 }) {
   const n = p.layers.filter((l) => l.include && l.features.length).length;
+  const ed = p.editable?.on ?? false;
   return (
     <section className="pcard import-card">
       <h3><Icon name="upload" size={15} />Import <span className="h-note">{p.fileLabel}</span></h3>
+      {p.editable && (
+        <div className="imp-mode" role="radiogroup" aria-label="Save as">
+          <button type="button" role="radio" aria-checked={!ed} className={!ed ? "on" : ""} onClick={() => p.editable!.onChange(false)}>
+            <b>Reference layer</b><span>View only: boundaries, roads, a client's map.</span>
+          </button>
+          <button type="button" role="radio" aria-checked={ed} className={ed ? "on" : ""} disabled={!p.editable.allowed} onClick={() => p.editable!.onChange(true)}
+            title={p.editable.allowed ? undefined : "Only owners can make new editable layers"}>
+            <b>Editable layer</b><span>Sites you can change, add to and visit, with their own fields.</span>
+          </button>
+        </div>
+      )}
       {p.layers.map((l, i) => (
         <div className="imp-layer" key={i}>
           <div className="imp-row">
@@ -33,18 +47,20 @@ export function ImportCard(p: {
             <input className="imp-name" value={l.name} onChange={(e) => p.onChange(i, { name: e.target.value })} aria-label="Layer name" />
           </div>
           <p className="muted small">{describe(l)} · {l.projection}</p>
-          <div className="swatches">
+          {!ed && <div className="swatches">
             {REF_COLOURS.map((c) => (
               <button key={c} className={`sw ${l.colour === c ? "on" : ""}`} style={{ background: c }} onClick={() => p.onChange(i, { colour: c })} aria-label={`Colour ${c}`} />
             ))}
-          </div>
+          </div>}
           {l.warnings.map((w, k) => <p key={k} className="field-note">{w}</p>)}
         </div>
       ))}
-      <p className="muted small">Saved layers are shared with everyone in your organisation.</p>
+      <p className="muted small">{ed
+        ? <>Next you'll check the fields worked out from the file's columns. {p.editable?.project ? <>The layer goes in <b>{p.editable.project}</b>.</> : "The layer shows in every project (move it on the Projects page)."} A file with points and areas becomes one layer of each.</>
+        : "Saved layers are shared with everyone in your organisation."}</p>
       <div className="btn-row">
         <button className="primary" disabled={!!p.busy || n === 0} onClick={p.onSave}>
-          {p.busy ? <><span className="spinner" />{p.busy}</> : <><Icon name="check" size={15} />Save {n === 1 ? "layer" : `${n} layers`}</>}
+          {p.busy ? <><span className="spinner" />{p.busy}</> : ed ? <>Next: check the fields</> : <><Icon name="check" size={15} />Save {n === 1 ? "layer" : `${n} layers`}</>}
         </button>
         <button className="ghost" disabled={!!p.busy} onClick={p.onCancel}><Icon name="close" size={15} />Cancel</button>
       </div>

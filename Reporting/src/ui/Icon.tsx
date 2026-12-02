@@ -31,7 +31,17 @@ const PATHS: Record<string, string> = {
   addArea: "M5 7.5 12 3.5l7 5-2.5 10.5h-9L5 7.5Z M5 7.5h.01 M12 3.5h.01 M19 8.5h.01 M16.5 19h.01 M7.5 19h.01",
   edit: "M4 20h4L19.5 8.5a2.1 2.1 0 0 0-4-4L4 16v4Z M14 6l4 4",
   shape: "M5 6.5 12 4l7 4.5-3 10H8L5 6.5Z M12 4v.01 M5 6.5v.01 M19 8.5v.01 M16 18.5v.01 M8 18.5v.01",
+  magnet: "M6 3v8a6 6 0 0 0 12 0V3 M6 3h4v8a2 2 0 0 0 4 0V3h4 M6 7h4 M14 7h4",
+  scissors: "M6 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z M8.5 7.5 20 19 M8.5 16.5 20 5",
+  merge: "M4 4h7v7H4z M13 13h7v7h-7z M11 7.5h4.5v5.5",
+  users: "M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z M2 21v-1a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v1 M16 3.5a4 4 0 0 1 0 7.5 M22 21v-1a6 6 0 0 0-4-5.6",
   upload: "M12 16V4 M7 8.5l5-5 5 5 M4 20h16",
+  chevronLeft: "M15 5l-7 7 7 7",
+  image: "M4 5h16v14H4z M4 16l5-5 4 4 3-3 4 4 M15 9.5a1.5 1.5 0 1 0 0-.01",
+  compass: "M12 3l4 18-4-4-4 4z",
+  type: "M5 6V4h14v2 M12 4v16 M9 20h6",
+  printer: "M6 9V3h12v6 M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2 M6 14h12v7H6z",
+  share: "M18 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z M6 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z M18 22a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z M8.6 13.5l6.8 4 M15.4 6.5l-6.8 4",
   trash: "M4 7h16 M10 11v6 M14 11v6 M6 7l1 13h10l1-13 M9 7V4h6v3",
 };
 
@@ -47,12 +57,24 @@ export function Icon({ name, size = 18, title }: { name: IconName; size?: number
   );
 }
 
-/** The EcoSync mark: a leaf on a location pin. */
+/** The EcoSync mark: a white seedling in a green hexagon (as on the EcoSyncField unit). */
 export function Logo({ size = 26 }: { size?: number }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true">
-      <path d="M16 2C9.4 2 4 7.2 4 13.7 4 22.4 16 30 16 30s12-7.6 12-16.3C28 7.2 22.6 2 16 2Z" fill="var(--accent)" />
-      <path d="M10.5 18.5c0-5.5 4-9 11-9.5-.3 6.8-3.9 10.6-9.3 10.6 M12 18l5-5" fill="none" stroke="var(--accent-ink)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" className="logo-mark">
+      <defs>
+        <linearGradient id="ecosync-mark" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stopColor="#6BE23F" />
+          <stop offset="1" stopColor="#2FB51F" />
+        </linearGradient>
+      </defs>
+      <path d="M16 2.2 28.2 9.1v13.8L16 29.8 3.8 22.9V9.1Z" fill="url(#ecosync-mark)" stroke="url(#ecosync-mark)" strokeWidth="2.4" strokeLinejoin="round" />
+      <g fill="#fff">
+        <path d="M15.1 12.6h1.8v11.2h-1.8z" />
+        <path d="M16 17.2c.3-3.8 3-6.1 6.9-6.2-.2 3.9-2.8 6.2-6.9 6.2Z" />
+        <path d="M16 19.4c-.3-3.5-2.8-5.6-6.4-5.7.2 3.6 2.6 5.7 6.4 5.7Z" />
+        <path d="M16 13.4c-1.6-1.4-1.6-3.9 0-5.5 1.6 1.6 1.6 4.1 0 5.5Z" />
+        <path d="M11.8 23.4h8.4a.9.9 0 0 1 0 1.8h-8.4a.9.9 0 0 1 0-1.8Z" />
+      </g>
     </svg>
   );
 }

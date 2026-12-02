@@ -13,6 +13,8 @@ export const CONFIG = {
   // EcoSync Data Platform (Supabase, Sydney). The publishable key is meant to
   // be public - row-level security decides what each signed-in person sees.
   // NEVER put the secret / service_role key here.
+  // The app's public address: client map links and invite / password emails use it.
+  siteUrl: "https://ecosync.fieldpointenvironmental.com.au",
   platform: {
     url: "https://ochrxvsglrsbzrbuzpvx.supabase.co",
     publishableKey: "sb_publishable_jJUG7Ru--3EC27Uive5zeg_YFaN3Yqt",
@@ -115,3 +117,6 @@ export const TARGETS: Target[] = [
 
 // Species not in the list still draw, in these colours, in a stable order.
 export const FALLBACK_COLOURS = ["#1F78B4", "#FF7F00", "#6A3D9A", "#B15928", "#A6CEE3", "#FB9A99", "#CAB2D6"];
+
+/** Where emailed links and shared maps should point: this PC while developing, otherwise the public address. */
+export const siteOrigin = () => (location.hostname === "localhost" ? location.origin : CONFIG.siteUrl);

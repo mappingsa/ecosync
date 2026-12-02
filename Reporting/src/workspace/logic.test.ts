@@ -82,9 +82,38 @@ test("GeoJSON keeps the shapes and tidy properties", () => {
   assert.ok(g.features[3].properties.area_m2 > 9_800);
 });
 
+test("Shapefile zip: one per kind of record, readable by the importer", async () => {
+  const { toShapefileZip } = await import("./logic");
+  const { unzip } = await import("./importers/zip");
+  const { readShapefile } = await import("./importers/shapefile");
+  const files = await unzip(toShapefileZip(items, targets, "Australia/Adelaide", "ecosync_x"));
+  const names = [...files.keys()];
+  for (const k of ["points", "areas", "tracks"]) assert.ok(names.includes(`ecosync_x_${k}.shp`), k);
+  assert.ok(names.includes("ecosync_x_README.txt"));
+  const pts = readShapefile("p", files.get("ecosync_x_points.shp")!, files.get("ecosync_x_points.dbf"), undefined, "UTF-8");
+  assert.equal(pts.features.length, items.filter((i) => i.layer === "points").length);
+  assert.equal(pts.features[0].properties.METHOD, "Cut and swab");
+  assert.equal(typeof pts.features[0].properties.ACCURACY_M, "number");
+  const ar = readShapefile("a", files.get("ecosync_x_areas.shp")!, files.get("ecosync_x_areas.dbf"));
+  assert.equal(ar.features[0].geometry?.type, "Polygon");
+  assert.ok((ar.features[0].properties.AREA_M2 as number) > 9_800);
+  assert.ok(Math.abs((ar.features[0].properties.AREA_HA as number) - (ar.features[0].properties.AREA_M2 as number) / 10000) < 1e-3);
+  const tr = readShapefile("t", files.get("ecosync_x_tracks.shp")!, files.get("ecosync_x_tracks.dbf"));
+  assert.ok((tr.features[0].properties.LENGTH_M as number) > 1000);
+});
+
+test("KML: folders per kind, coloured", async () => {
+  const { toKml } = await import("./logic");
+  const k = toKml(items, targets, "Australia/Adelaide", "x", (it) => (it.layer === "tracks" ? "#00E5FF" : "#2E7D32"));
+  assert.match(k, /<Folder><name>Points \(\d+\)<\/name>/);
+  assert.match(k, /<Folder><name>Track \(1\)<\/name>/);
+  assert.match(k, /<color>ff327d2e<\/color>/);
+  assert.match(k, /African Boxthorn - Cut and swab/);
+});
+
 test("scale, coordinates and coordinate search", async () => {
   const { scaleDenominator, fmtScale, fmtCoord, parseLatLon } = await import("./logic");
-  assert.ok(Math.abs(scaleDenominator(0, 0) - 591_658_000) < 5000);
+  assert.ok(Math.abs(scaleDenominator(0, 0) - 295_829_000) < 5000); // MapLibre zoom 0: the world is 512 px wide
   assert.equal(fmtScale(1234.5), "1:1,200");
   assert.equal(fmtScale(512), "1:512");
   assert.equal(fmtCoord([140.6, -34.3]), "34.30000° S, 140.60000° E");
@@ -93,4 +122,15 @@ test("scale, coordinates and coordinate search", async () => {
   assert.deepEqual(parseLatLon("140.6 -34.3"), [140.6, -34.3]);
   assert.equal(parseLatLon("EP-C489.5"), null);
   assert.equal(parseLatLon("200, 300"), null);
+});
+
+test("heat map: points count 1, areas by size (capped), tracks left out", async () => {
+  const { heatPoints } = await import("./logic");
+  const big: Item = { layer: "polygons", f: { type: "Feature", properties: {}, geometry: { type: "Polygon", coordinates: [[[140, -34], [140.1, -34], [140.1, -34.1], [140, -34.1], [140, -34]]] } } };
+  const h = heatPoints([items[0], { layer: "polygons", f: sq }, big, track]);
+  assert.equal(h.length, 3);
+  assert.equal(h[0].properties.w, 1);
+  assert.ok(Math.abs(h[1].properties.w - 21) < 0.5, `1 ha area weighs about 21: ${h[1].properties.w}`);
+  assert.equal(h[2].properties.w, 40);
+  assert.ok(Math.abs(h[1].geometry.coordinates[0] - 140.6005435) < 1e-6);
 });

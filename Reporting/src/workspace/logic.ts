@@ -4,6 +4,8 @@
 import type { Feature, TargetRow } from "../data/types";
 import type { WorkspaceLayer } from "../data/platform";
 import { areaM2, attr, bounds, lengthM, methodOf, speciesOf } from "../report/stats";
+import { numberShape, PRJ_WGS84, textWidth, writeDbf, writeShp, type DbfField, type DbfValue, type ShpKind } from "./importers/shpwrite";
+import { zip } from "./importers/zip";
 
 export interface Item {
   layer: WorkspaceLayer;
@@ -177,7 +179,8 @@ export function toGeoJson(items: Item[], targets: TargetRow[], timeZone: string)
 
 /** Map scale 1:N at a latitude and zoom (Web Mercator, 96 dpi screen). */
 export function scaleDenominator(lat: number, zoom: number): number {
-  const metresPerPixel = (156543.03392 * Math.cos((lat * Math.PI) / 180)) / 2 ** zoom;
+  // MapLibre's zoom levels use 512-pixel tiles (half the 256-pixel convention)
+  const metresPerPixel = (78271.51696 * Math.cos((lat * Math.PI) / 180)) / 2 ** zoom;
   return metresPerPixel * (96 / 0.0254);
 }
 
@@ -203,4 +206,204 @@ export function parseLatLon(text: string): [number, number] | null {
   if (Math.abs(a) <= 90 && ok(a, b) && !(Math.abs(b) <= 90 && Math.abs(a) > 90)) return [b, a]; // lat, lon
   if (ok(b, a)) return [a, b];                                                                     // lon, lat
   return null;
+}
+
+// --- heat map -------------------------------------------------------------------------
+
+/**
+ * One weighted point per spray record for the heat map: a spot spray counts 1;
+ * lines and areas count for more the bigger they are (capped, so one huge
+ * area doesn't drown everything else). Tracks aren't spray, so they're left out.
+ */
+export function heatPoints(items: Item[]): { type: "Feature"; geometry: { type: "Point"; coordinates: [number, number] }; properties: { w: number } }[] {
+  const out = [];
+  for (const it of items) {
+    if (it.layer === "tracks" || !it.f.geometry) continue;
+    let at: [number, number], w: number;
+    if (it.f.geometry.type === "Point") {
+      at = it.f.geometry.coordinates;
+      w = 1;
+    } else {
+      const b = bounds([it.f]);
+      if (!b) continue;
+      at = [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2];
+      w = it.layer === "polygons" ? Math.min(40, 1 + areaM2(it.f) / 500) : Math.min(20, 1 + lengthM(it.f) / 50);
+    }
+    out.push({ type: "Feature" as const, geometry: { type: "Point" as const, coordinates: at }, properties: { w: Math.round(w * 100) / 100 } });
+  }
+  return out;
+}
+
+// --- survey records (pest animals, tree health, vegetation, weed observations) ---------
+
+/** Survey records come from report_surveys; their keys start "sv:". */
+export const svKey = (f: Feature) => `sv:${String(attr(f.properties, "id") ?? "")}`;
+const prop = (f: Feature, k: string) => {
+  const v = f.properties[k];
+  return v == null || v === "" ? null : String(v);
+};
+export const svJob = (f: Feature) => prop(f, "Job_Number")?.trim() || "(no job)";
+/** "Pest animals", "Tree health", "Weed observations", "General lines"... */
+export const svSurvey = (f: Feature) => (prop(f, "purpose") === "weeds" ? "Weed observations" : prop(f, "survey") === "General" ? "General lines" : prop(f, "survey") ?? "Survey");
+/** "Crown condition – Moderate dieback", "Active warren". */
+export const svActivity = (f: Feature) => [prop(f, "activity_group"), prop(f, "activity")].filter(Boolean).join(" – ") || "(no activity)";
+export const svSpecies = (f: Feature) => prop(f, "species");
+/** "48.5 cm", "40 %", "Q12 10x10 m", or null. */
+export function svValue(f: Feature): string | null {
+  const v = f.properties.value, t = prop(f, "value_text");
+  if (v != null && v !== "" && Number.isFinite(Number(v))) {
+    const u = prop(f, "value_unit");
+    return `${Number(v)}${u ? (u === "%" ? " %" : ` ${u}`) : ""}`;
+  }
+  return t;
+}
+/** The species' colour; general lines white; anything else without a species amber. */
+export const svColour = (f: Feature) => prop(f, "species_colour") ?? (svSurvey(f) === "General lines" ? "#FFFFFF" : "#FFB300");
+
+export interface SurveyFilters {
+  surveys: string[]; // empty = all
+  activities: string[];
+}
+export const NO_SURVEY_FILTERS: SurveyFilters = { surveys: [], activities: [] };
+
+const countFacet = (vals: string[]): Facet => {
+  const m = new Map<string, number>();
+  for (const v of vals) m.set(v, (m.get(v) ?? 0) + 1);
+  return [...m.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+};
+
+/** Surveys present, and the activities - only those of the picked surveys, when some are picked. */
+export function surveyFacets(svs: Feature[], sf: SurveyFilters): { surveys: Facet; activities: Facet; species: Facet; jobs: Facet } {
+  const inSurvey = sf.surveys.length ? svs.filter((f) => sf.surveys.includes(svSurvey(f))) : svs;
+  return {
+    surveys: countFacet(svs.map(svSurvey)),
+    activities: countFacet(inSurvey.map(svActivity)),
+    species: countFacet(svs.map(svSpecies).filter((s): s is string => !!s)),
+    jobs: countFacet(svs.map(svJob)),
+  };
+}
+
+/**
+ * The job and species filters apply to survey records too. A record with no species
+ * (a survey effort line, ground cover) stays as context when species are picked, like tracks.
+ * The method filter is for treatments, so it hides every survey record.
+ */
+export function applySurveyFilters(svs: Feature[], fl: Filters, sf: SurveyFilters): Feature[] {
+  if (fl.methods.length) return [];
+  const jobs = new Set(fl.jobs), species = new Set(fl.species), surveys = new Set(sf.surveys), acts = new Set(sf.activities);
+  return svs.filter((f) => {
+    if (jobs.size && !jobs.has(svJob(f))) return false;
+    const sp = svSpecies(f);
+    if (species.size && sp && !species.has(sp)) return false;
+    if (surveys.size && !surveys.has(svSurvey(f))) return false;
+    if (acts.size && !acts.has(svActivity(f))) return false;
+    return true;
+  });
+}
+
+/** Two facets added together (treatments and surveys share the Job and Species lists). */
+export function mergeFacets(a: Facet, b: Facet): Facet {
+  const m = new Map(a);
+  for (const [k, n] of b) m.set(k, (m.get(k) ?? 0) + n);
+  return [...m.entries()].sort((x, y) => x[0].localeCompare(y[0]));
+}
+
+// Shapefile and KML -------------------------------------------------------------------
+
+const SHP_SETS: { layer: WorkspaceLayer; suffix: string; kind: ShpKind }[] = [
+  { layer: "points", suffix: "points", kind: "point" },
+  { layer: "lines", suffix: "lines", kind: "line" },
+  { layer: "polygons", suffix: "areas", kind: "polygon" },
+  { layer: "tracks", suffix: "tracks", kind: "line" },
+];
+
+/**
+ * A zip with one Shapefile per kind of record (points, lines, areas, tracks: a Shapefile
+ * holds one shape type), in longitude / latitude, and a README of the columns.
+ */
+export function toShapefileZip(items: Item[], targets: TargetRow[], timeZone: string, base: string): Uint8Array {
+  const files: [string, Uint8Array | string][] = [];
+  const notes = [`EcoSync spray records - ${base}`, `Exported ${localTime(Date.now(), timeZone)} (${timeZone} time). Coordinates are longitude / latitude (WGS84 / GDA2020, within 2 m).`, ""];
+  for (const set of SHP_SETS) {
+    const its = items.filter((i) => i.layer === set.layer && i.f.geometry);
+    if (!its.length) continue;
+    const rows = its.map((it) => toRow(it, targets));
+    const sized = set.layer === "polygons" ? "AREA" : set.layer === "points" ? null : "LENGTH";
+    const values: DbfValue[][] = its.map((it, k) => {
+      const r = rows[k];
+      const t = localTime(r.time, timeZone);
+      return [
+        r.job, r.species || null, r.method || null, t.slice(0, 10) || null, t || null, r.accuracy,
+        ...(sized === "AREA" ? [r.size == null ? null : +r.size.toFixed(1), r.size == null ? null : +(r.size / 10000).toFixed(4)] : sized ? [r.size == null ? null : +r.size.toFixed(1)] : []),
+        attr(it.f.properties, "id") == null ? null : String(attr(it.f.properties, "id")),
+      ];
+    });
+    const col = (i: number) => values.map((v) => v[i]);
+    const fields: DbfField[] = [
+      { name: "JOB", type: "C", width: textWidth(col(0)) },
+      { name: "SPECIES", type: "C", width: textWidth(col(1)) },
+      { name: "METHOD", type: "C", width: textWidth(col(2)) },
+      { name: "DATE", type: "D", width: 8 },
+      { name: "TIME_LOCAL", type: "C", width: 19 },
+      { name: "ACCURACY_M", type: "N", ...numberShape(col(5), false) },
+      ...(sized === "AREA"
+        ? [{ name: "AREA_M2", type: "N" as const, width: 14, decimals: 1 }, { name: "AREA_HA", type: "N" as const, width: 14, decimals: 4 }]
+        : sized ? [{ name: "LENGTH_M", type: "N" as const, width: 14, decimals: 1 }] : []),
+      { name: "ID", type: "C", width: textWidth(values.map((v) => v[v.length - 1])) },
+    ];
+    const name = `${base}_${set.suffix}`;
+    const { shp, shx } = writeShp(set.kind, its.map((i) => i.f.geometry));
+    files.push([`${name}.shp`, shp], [`${name}.shx`, shx], [`${name}.dbf`, writeDbf(fields, values)], [`${name}.prj`, PRJ_WGS84], [`${name}.cpg`, "UTF-8"]);
+    notes.push(`${name}.shp: ${its.length.toLocaleString()} ${LAYER_NAMES[set.layer].toLowerCase()}`);
+  }
+  notes.push("", "Columns:", "  JOB         job number", "  SPECIES     target species", "  METHOD      treatment method",
+    "  DATE        date of treatment", "  TIME_LOCAL  date and time of treatment (local)", "  ACCURACY_M  GPS accuracy (m) when recorded",
+    "  LENGTH_M    length (lines and tracks)", "  AREA_M2     area in square metres (areas)", "  AREA_HA     area in hectares (areas)", "  ID          the record's ID");
+  files.push([`${base}_README.txt`, notes.join("\r\n")]);
+  return zip(files);
+}
+
+const kx = (s: unknown) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const kColour = (hex: string, alpha = "ff") => {
+  const h = hex.replace("#", "").padEnd(6, "0").slice(0, 6);
+  return `${alpha}${h.slice(4, 6)}${h.slice(2, 4)}${h.slice(0, 2)}`.toLowerCase();
+};
+const kCoords = (r: number[][]) => r.map((p) => `${+p[0].toFixed(7)},${+p[1].toFixed(7)},0`).join(" ");
+function kGeom(g: NonNullable<Feature["geometry"]>): string {
+  switch (g.type) {
+    case "Point": return `<Point><coordinates>${kCoords([g.coordinates])}</coordinates></Point>`;
+    case "LineString": return `<LineString><tessellate>1</tessellate><coordinates>${kCoords(g.coordinates)}</coordinates></LineString>`;
+    case "MultiLineString": return `<MultiGeometry>${g.coordinates.map((l) => kGeom({ type: "LineString", coordinates: l })).join("")}</MultiGeometry>`;
+    case "Polygon": return `<Polygon>${g.coordinates.map((r, i) => { const t = i ? "innerBoundaryIs" : "outerBoundaryIs"; return `<${t}><LinearRing><coordinates>${kCoords(r)}</coordinates></LinearRing></${t}>`; }).join("")}</Polygon>`;
+    case "MultiPolygon": return `<MultiGeometry>${g.coordinates.map((p) => kGeom({ type: "Polygon", coordinates: p })).join("")}</MultiGeometry>`;
+  }
+}
+
+/** KML for Google Earth: a folder per kind of record, coloured as on the map (species and method). */
+export function toKml(items: Item[], targets: TargetRow[], timeZone: string, title: string, colourOf: (it: Item) => string): string {
+  const styles = new Map<string, string>();
+  const style = (c: string) => {
+    const id = `c${c.replace("#", "").toLowerCase()}`;
+    if (!styles.has(id)) styles.set(id, `<Style id="${id}"><IconStyle><color>${kColour(c)}</color><scale>0.8</scale><Icon><href>https://maps.google.com/mapfiles/kml/shapes/placemark_circle.png</href></Icon></IconStyle><LineStyle><color>${kColour(c)}</color><width>3</width></LineStyle><PolyStyle><color>${kColour(c, "66")}</color></PolyStyle></Style>`);
+    return id;
+  };
+  const folders = SHP_SETS.map((set) => {
+    const its = items.filter((i) => i.layer === set.layer && i.f.geometry);
+    if (!its.length) return "";
+    const marks = its.map((it) => {
+      const r = toRow(it, targets);
+      const rows: [string, unknown][] = [
+        ["Job", r.job], ["Species", r.species], ["Method", r.method], ["Time", localTime(r.time, timeZone)],
+        ["GPS accuracy (m)", r.accuracy],
+        ...(it.layer === "polygons" && r.size != null ? [["Area", fmtArea(r.size)] as [string, unknown]] : []),
+        ...((it.layer === "lines" || it.layer === "tracks") && r.size != null ? [["Length", fmtLength(r.size)] as [string, unknown]] : []),
+      ];
+      const desc = rows.filter(([, v]) => v != null && v !== "").map(([k, v]) => `<b>${kx(k)}:</b> ${kx(v)}`).join("<br>");
+      const data = rows.map(([k, v]) => `<Data name="${kx(k)}"><value>${kx(v)}</value></Data>`).join("");
+      const name = it.layer === "tracks" ? `Track ${localTime(r.time, timeZone).slice(0, 16)}` : [r.species, r.method].filter(Boolean).join(" - ") || LAYER_NAMES[it.layer];
+      return `<Placemark><name>${kx(name)}</name><styleUrl>#${style(colourOf(it))}</styleUrl><description><![CDATA[${desc}]]></description><ExtendedData>${data}</ExtendedData>${kGeom(it.f.geometry!)}</Placemark>`;
+    });
+    return `<Folder><name>${kx(LAYER_NAMES[set.layer])} (${its.length})</name>${marks.join("\n")}</Folder>`;
+  }).join("\n");
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>${kx(title)}</name>${[...styles.values()].join("")}\n${folders}</Document></kml>`;
 }

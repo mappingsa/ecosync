@@ -37,6 +37,58 @@
 #include <sys/select.h>   // select() - used to test socket writability without blocking
 #include <esp_system.h>   // esp_reset_reason() - why the last restart happened
 #include <Preferences.h>  // boot counter, survives both reset and power cycle
+#include <ArduinoJson.h>  // 7.4.3. NOTE: v7 API - JsonDocument has no size
+                          // parameter and StaticJsonDocument is gone. Almost
+                          // every example online is still v6; do not copy one.
+
+// The ESP32 core's bundled root certificates, linked in as a binary blob.
+//
+// THIS IS THE ONE LINE MOST LIKELY TO FAIL AT LINK TIME. The symbol comes from
+// the core's crt_bundle component; if the build reports an undefined reference
+// to _binary_x509_crt_bundle_start, the bundle is not being linked and the
+// fallback is to pin Supabase's real root in a second PEM on the card.
+//
+// It is worth the risk: a pinned root means Supabase changing certificate
+// authority silently kills every unit in the field, and /ca.pem is pinned to
+// the ArcGIS chain, not this host.
+// BOTH ends are needed: ESP32 core 3.x takes (bundle, size), where core 2.x
+// took just the pointer. Nearly every example online is the 2.x one-argument
+// form and fails to compile here with "candidate expects 2 arguments".
+extern const uint8_t rootca_crt_bundle_start[] asm("_binary_x509_crt_bundle_start");
+extern const uint8_t rootca_crt_bundle_end[]   asm("_binary_x509_crt_bundle_end");
+
+// ==========================================
+// 0. FORWARD DECLARATIONS
+// ==========================================
+// Arduino writes prototypes for the functions in a .ino and inserts them above
+// the sketch, which is why this file can normally call a function defined
+// further down. It stops working at the C++11 raw string that holds the map
+// page's JavaScript: the generator does not understand that syntax and reads
+// the JS as C++, so NOTHING DEFINED BELOW THAT BLOCK GETS A PROTOTYPE. Those
+// functions can only be called from below it - or from above it, if they are
+// declared here by hand.
+//
+// The delimiter itself is deliberately not written out anywhere in this
+// comment. The generator is looking for exactly that token and does not skip
+// comments reliably; naming it here could stop prototypes being generated for
+// the whole file, which is a far stranger failure than the one being
+// explained. There is one such block in this sketch, in the map page handler.
+//
+// This cost a build on 24 Nov. handleUnsynced sits above the block and calls
+// csvField, which sits below it, and the error names only csvField, so it
+// reads like a typo rather than a rule. It is the rule.
+//
+// Adding a call from above the block to anything below it means adding its
+// prototype here.
+String csvField(const String &row, int index, char sep);
+
+// Walks one survey's activities straight off the card. Declared here because
+// it is DEFINED below the map page's JavaScript block and Field Setup, which
+// calls it, sits above that - see the note above about prototypes.
+typedef void (*ActivityFn)(const String &id, const String &name, const String &group,
+                           const String &shape, const String &speciesId,
+                           const String &speciesName, void *ctx);
+bool forEachActivity(const String &surveyId, ActivityFn cb, void *ctx);
 
 // ==========================================
 // 1. CONSTANTS
@@ -53,6 +105,21 @@ const size_t CONFIG_MIN_BYTES = 200;
 // swallow this morning's first one.
 const unsigned long LASTPOINT_MAX_AGE_S = 600;
 const char* CA_CERT_PATH  = "/ca.pem";
+// Trust anchors for the EcoSync platform, kept separate from /ca.pem because
+// that one is pinned to the ArcGIS chain. See loadEcosyncCaFromSD().
+const char* ECOSYNC_CA_PATH     = "/ecosync_ca.pem";
+// Uploads through the Card Files page land in /web, so that is checked too.
+// A trust anchor you can replace over Wi-Fi is one you can fix on a unit that
+// is three hours away in somebody else's ute.
+const char* ECOSYNC_CA_PATH_WEB = "/web/ecosync_ca.pem";
+// More markers than this and a phone starts to struggle; the count is still
+// reported so nothing looks lost.
+const int   UNSYNCED_MAP_MAX = 400;
+const char* LISTS_PATH    = "/lists.json";
+const char* LISTS_TMP     = "/lists.tmp";
+// Smallest reply that could be real. A truncated download that still parses is
+// the dangerous case - this is the cheap guard before the rename.
+const size_t LISTS_MIN_BYTES = 40;
 const char* PENDING_PTS   = "/pending.csv";
 const char* PENDING_POLY  = "/pending_poly.csv";
 // Continuous track points go to their own file and their own layer. One
@@ -68,12 +135,19 @@ const char* TMP_TRACK     = "/pending_track.tmp";
 // LINE mode. A polyline is a ring that never closes: bait trails, and the
 // "effort line" a Board logs to say which roads have actually been driven.
 const char* PENDING_LINE  = "/pending_line.csv";
+// Observations and, later, every survey record. Same twelve comma-separated
+// columns as /pending.csv so csvField and the whole batching path work
+// unchanged, plus a thirteenth holding the activity id. Append-only like the
+// others, so a card written by an older build still parses - it simply has no
+// thirteenth field and the record is skipped rather than mis-sent.
+const char* PENDING_SURVEY = "/pending_survey.csv";
 const char* TMP_LINE      = "/pending_line.tmp";
 
 const int   SD_CS_PIN     = 5;
 // Bump this on every build that leaves this machine. It prints at boot and
 // shows on the dashboard, so the version actually running is never in doubt.
-const char* FIRMWARE_BUILD = "20261114-k map colour by target";
+const char* FIRMWARE_BUILD = "20261202-j set the clock";
+const char* FIRMWARE_VERSION = "2.5.0";
 
 const int   TRIGGER_PIN   = 14;
 
@@ -122,6 +196,95 @@ unsigned long diffSolnFirstMs = 0;   // how long after boot corrections first ap
 // no way to point a trial unit at a test service. They are now config.txt keys
 // with these as the defaults, so an empty or missing key keeps today's
 // behaviour exactly.
+// --- Which platform this unit uploads to ------------------------------------
+//
+// "esri" | "ecosync" | "both". DEFAULT IS esri, and that default is the whole
+// safety property: flashing this build onto 001 or 002 with their existing
+// config.txt must behave exactly like the frozen 2.4 build. No sync_to line in
+// the file means esri, which means the ArcGIS path runs and nothing about the
+// operator's Field Setup page changes.
+//
+// "both" exists for moving a unit across gradually - each upload keeps its own
+// synced position, and a failure in one must never hold up the other.
+String syncTo      = "esri";
+String ecosyncUrl  = "";    // https://<project>.supabase.co/functions/v1/unit-sync
+String ecosyncKey  = "";    // esu_... secret. Advanced page only, never /saveConfig.
+
+bool syncEsriOn()    { return syncTo == "esri"    || syncTo == "both"; }
+bool syncEcosyncOn() { return syncTo == "ecosync" || syncTo == "both"; }
+
+// Configured, not merely selected. An EcoSync mode with no URL or key uploads
+// NOWHERE and must not quietly become an ArcGIS unit - that would push an
+// EcoSync-only unit's records into the ArcGIS layer, which is worse than not
+// uploading at all. Records keep going to SD and go up the moment a key is
+// entered, because the stable ids and /ecosync.pos make that safe.
+bool ecosyncReady() { return ecosyncUrl.length() > 0 && ecosyncKey.length() > 0; }
+
+// --- The downloaded lists ----------------------------------------------------
+//
+// Caps, not dynamic growth. FPE has about 10 jobs, 30 species and 6 methods, so
+// these are roughly double the real figures - generous enough not to bite, small
+// enough that a runaway reply cannot eat the heap the GNSS and web server need.
+// Overflow is DROPPED AND REPORTED rather than silently truncated, because a
+// species missing from a drop-down with no explanation is a field mystery.
+const int MAX_JOBS    = 24;
+const int MAX_SPECIES = 64;
+const int MAX_METHODS = 16;
+
+struct NamedId { String id; String name; };
+struct JobItem { String id; String number; String title; };
+struct SpeciesItem { String id; String name; String method; };  // method = usual one
+
+JobItem     listJobs[MAX_JOBS];
+SpeciesItem listSpecies[MAX_SPECIES];
+NamedId     listMethods[MAX_METHODS];
+
+// The surveys themselves - NAMES ONLY, never their activities.
+//
+// FPE has 121 activities across four surveys. Held as Arduino Strings that is
+// roughly 70 KB, against a runtime budget that sits near 54 KB during a sync.
+// They cannot live in RAM, so only the eight survey names do - enough to fill
+// the picker - and the activities are read off the card when Field Setup is
+// actually being drawn, which happens at idle with ~119 KB free.
+const int MAX_SURVEYS = 8;
+NamedId   listSurveys[MAX_SURVEYS];
+int       nSurveys = 0;
+int  nJobs = 0, nSpecies = 0, nMethods = 0;
+
+String listsVersion    = "";   // the platform's version token for this set
+String listsUnitName   = "";
+bool   listsLoaded     = false;
+String listsStatus     = "not downloaded";  // shown on the dashboard
+bool   listsTruncated  = false;
+
+// 401 or 403. Latched on purpose: the spec says stop syncing and wait for the
+// config to change rather than hammering an endpoint that has already said no.
+// Cleared by a successful request or by saving the Advanced page.
+// Byte offset in each queue file that the platform has ACKNOWLEDGED. The CSVs
+// are append-only and never rewritten, so an offset fully describes what is up.
+long posPts = 0, posPoly = 0, posLine = 0, posTrack = 0, posSurvey = 0;
+
+// --- Joining one run's track pieces together --------------------------------
+//
+// A long run does not fit in one POST, so it goes up as pieces and the platform
+// joins pieces of the same run into one line. The spec requires each piece to
+// START with the last point of the previous piece, or the join leaves a visible
+// gap of up to the thinning distance.
+//
+// Persisted in /ecosync.pos rather than kept only in RAM. A flat battery
+// half way through a run's upload would otherwise lose the overlap point, and
+// the gap it leaves is permanent - the platform has already stored the piece.
+String        trkPrevRun   = "";
+double        trkPrevLat   = 0.0;
+double        trkPrevLon   = 0.0;
+unsigned long trkPrevEpoch = 0;
+
+bool   ecosyncAuthFailed = false;
+// Set when a POST reply carries a different lists version. Acted on OUTSIDE the
+// upload, so refreshing the lists can never stall a sync that is working.
+bool   listsNeedRefresh  = false;
+
+
 String esriPointServiceURL   = "https://services2.arcgis.com/2qaBxVgMaOYvQXaU/arcgis/rest/services/MSA_Weed_Spray_Points/FeatureServer/0/addFeatures";
 String esriPolygonServiceURL = "https://services2.arcgis.com/2qaBxVgMaOYvQXaU/arcgis/rest/services/MSA_Weed_Spray_Polygons/FeatureServer/0/addFeatures";
 String esriTrackServiceURL   = "https://services2.arcgis.com/2qaBxVgMaOYvQXaU/arcgis/rest/services/MSA_Weed_Spray_Track/FeatureServer/0/addFeatures";
@@ -200,13 +363,169 @@ const int POLY_COORD_RESERVE = 4096;  // pre-allocate to limit heap fragmentatio
 //   CONTINUOUS  A = seconds between fixes  B = minimum movement (m), 0 = off
 //   POLYGON     A = vertex spacing (m)     B = idle timeout (s)
 const int NUM_SLOTS = 4;
-String slotWeed[NUM_SLOTS]    = { "Target A", "Target B", "Target C", "Target D" };
-String slotControl[NUM_SLOTS] = { "Foliar Spray", "Foliar Spray", "Foliar Spray", "Foliar Spray" };
-String slotMode[NUM_SLOTS]    = { "POINT", "POINT", "POINT", "CONTINUOUS" };
-float  slotA[NUM_SLOTS]       = { -1.0, -1.0, -1.0, -1.0 };  // -1 = seed from the mode default
-float  slotB[NUM_SLOTS]       = { -1.0, -1.0, -1.0, -1.0 };
+// Deliberately NOT initialised with a braces list.
+//
+// NUM_SLOTS is meant to be the one thing you change to add slots, and a list
+// sized to four silently leaves the extras wrong. Most of them would only come
+// out blank and be repaired, but defaultWeed used to be a four-item list of
+// const char*, so slots five and six would have handed a NULL pointer to a
+// String - undefined behaviour, and a boot crash on this hardware.
+//
+// slotDefaults() below derives every default from the index instead, so
+// changing NUM_SLOTS to 6 gives Target E and Target F with correct timings and
+// nothing else to edit.
+String slotWeed[NUM_SLOTS];
+String slotControl[NUM_SLOTS];
+String slotMode[NUM_SLOTS];
+float  slotA[NUM_SLOTS];      // -1 = seed from the mode default
+float  slotB[NUM_SLOTS];
 int    currentSlot            = 0;
 String currentJobNumber = "FPE_Job_001";
+
+// --- What each slot is set to, in EcoSync terms ------------------------------
+//
+// These sit ALONGSIDE slotWeed/slotControl rather than replacing them. The
+// names stay the display and CSV values, so the dashboard, the record writer and
+// the whole ArcGIS path carry on untouched; the ids are what the POST sends.
+//
+// Keeping the name as well as the id is deliberate and the spec asks for it: if
+// a species is taken off the organisation's list, the unit must still show what
+// the slot was set to rather than going blank mid-season.
+// Treatment (species + method, the existing behaviour) or Observation (the
+// weed seen and mapped, no method). Landscape boards keep weed data both ways,
+// the same as they do for pests. "treatment" | "observation".
+String slotRecordType[NUM_SLOTS];
+
+// The platform's single "Weed observation" activity, from the lists. Every
+// observation record carries it. Empty means the lists predate it, and the
+// Observation option is then not offered at all.
+String weedObsActivityId = "";
+
+String slotSpeciesId[NUM_SLOTS];
+String slotMethodId[NUM_SLOTS];
+String slotSpeciesText[NUM_SLOTS];   // only for "Other (type it)"
+
+// --- Survey mode -----------------------------------------------------------
+//
+// "weed" is the behaviour this unit has always had: species plus control
+// method. Anything else is a survey id from the lists, and each slot then
+// carries an ACTIVITY instead - "Rabbit / Signs - rabbit warren" rather than a
+// weed and a method.
+//
+// The display names are stored alongside the ids on purpose, the same as
+// slotWeed and slotControl already are: an activity dropped from the
+// organisation's list must not blank out a slot the operator set this morning.
+String surveyMode = "weed";      // "weed" | <survey id>
+String surveyName = "";          // cached display name for the dashboard
+String slotActivityId[NUM_SLOTS];      // the activity, when in a survey
+String slotActivityShape[NUM_SLOTS];   // point | line | area | point_or_area
+String slotActivitySpecies[NUM_SLOTS]; // the activity's fixed species id, if any
+String slotActivityName[NUM_SLOTS];    // the activity's own label, display line 1
+String slotActivitySub[NUM_SLOTS];     // its group or species, display line 2
+
+bool inSurveyMode() { return surveyMode.length() > 0 && surveyMode != "weed"; }
+
+// What a slot SHOWS, and what goes into column 0 of the record.
+//
+// A survey keeps its own pair of display strings rather than borrowing
+// slotWeed and slotControl. The first build of the picker borrowed them, and
+// that made choosing a survey destructive: switching to Pest animals wrote
+// "Not set" / "Choose an activity" over four weed names, and switching back
+// to Weed control had nothing left to restore them from. Reported from the
+// field as "the switcher is losing the fields" - it was not a display fault,
+// the names were gone.
+//
+// They are two different labels for two different jobs, so they live in two
+// different places. A survey can now be picked up and dropped all day and the
+// weed slots underneath are untouched.
+//
+// refreshSlotNamesFromLists() is the same trap from the other side: it
+// re-derives slotWeed from slotSpeciesId every time the lists reload, which
+// would have overwritten an activity label mid-survey had they shared storage.
+String slotTitle(int i) {
+  if (!inSurveyMode()) return slotWeed[i];
+  return slotActivityId[i].length() ? slotActivityName[i] : String("Not set");
+}
+String slotSub(int i) {
+  if (!inSurveyMode()) return slotControl[i];
+  return slotActivityId[i].length() ? slotActivitySub[i] : String("Choose an activity");
+}
+
+// Seeded before the config file is read, so a slot the card never mentions
+// still starts somewhere sensible, and every value is derived from the index
+// rather than written out per slot.
+//
+// The LAST slot defaults to CONTINUOUS wherever it lands - that has always
+// been slot D's job, and tying it to NUM_SLOTS - 1 keeps it that way at any
+// slot count instead of pinning it to the fourth.
+String slotDefaultName(int i) { return "Target " + String((char)('A' + i)); }
+
+void slotDefaults() {
+  for (int i = 0; i < NUM_SLOTS; i++) {
+    slotWeed[i]       = slotDefaultName(i);
+    slotControl[i]    = "Foliar Spray";
+    slotMode[i]       = (i == NUM_SLOTS - 1) ? "CONTINUOUS" : "POINT";
+    slotRecordType[i] = "treatment";
+    slotA[i]          = -1.0;
+    slotB[i]          = -1.0;
+  }
+}
+String jobId = "";                   // the chosen job's uuid; name is currentJobNumber
+
+// Resolve an id to its display name, or "" when it is not in the lists.
+String speciesNameFor(const String &id) {
+  for (int i = 0; i < nSpecies; i++) if (listSpecies[i].id == id) return listSpecies[i].name;
+  return "";
+}
+String speciesUsualMethod(const String &id) {
+  for (int i = 0; i < nSpecies; i++) if (listSpecies[i].id == id) return listSpecies[i].method;
+  return "";
+}
+String methodNameFor(const String &id) {
+  for (int i = 0; i < nMethods; i++) if (listMethods[i].id == id) return listMethods[i].name;
+  return "";
+}
+String jobNumberFor(const String &id) {
+  for (int i = 0; i < nJobs; i++) if (listJobs[i].id == id) return listJobs[i].number;
+  return "";
+}
+
+// Refresh the stored display names from the lists, WITHOUT blanking anything
+// whose id has since been removed. Called after the lists load or reload.
+void refreshSlotNamesFromLists() {
+  if (!listsLoaded) return;
+  for (int i = 0; i < NUM_SLOTS; i++) {
+    if (slotSpeciesId[i].length()) {
+      String n = speciesNameFor(slotSpeciesId[i]);
+      if (n.length()) slotWeed[i] = n;        // still listed - keep the name current
+    } else if (slotSpeciesText[i].length()) {
+      slotWeed[i] = slotSpeciesText[i];       // "Other", the operator's own words
+    }
+    if (slotMethodId[i].length()) {
+      String n = methodNameFor(slotMethodId[i]);
+      if (n.length()) slotControl[i] = n;
+    }
+  }
+  if (jobId.length()) {
+    String n = jobNumberFor(jobId);
+    if (n.length()) currentJobNumber = n;
+  }
+}
+
+// What goes in the POST body's "firmware" field, and what the Team page shows.
+//
+// The platform only stores and displays this - it does not sort or compare - so
+// there is no semantic-version requirement. It is cut off past 40 characters,
+// which is why only the date-and-letter token of FIRMWARE_BUILD is sent and not
+// its description: "2.5.0 20261123-b", not "2.5.0 20261123-b ecosync mode...".
+String firmwareReport() {
+  String b = FIRMWARE_BUILD;
+  int sp = b.indexOf(' ');
+  if (sp > 0) b = b.substring(0, sp);
+  String s = String(FIRMWARE_VERSION) + " " + b;
+  if (s.length() > 40) s = s.substring(0, 40);
+  return s;
+}
 
 // Two networks, tried in turn.
 //
@@ -278,6 +597,7 @@ int    unsyncedPoints   = 0;
 int    unsyncedPolygons = 0;
 int    unsyncedTrack    = 0;
 int    unsyncedLines    = 0;
+int    unsyncedSurveys  = 0;
 String lastSyncStatus   = "Ready for first sync";
 String lastAction       = "System Booted";
 bool   systemArmed      = false;
@@ -319,6 +639,10 @@ float         live_accuracy_m  = 0.0;
 uint8_t       live_siv         = 0;
 uint8_t       live_fix_type    = 0;
 unsigned long live_epoch       = 0;
+// Has the SYSTEM clock been set from GNSS? Not the same thing as knowing the
+// time - this firmware has always known it and never told the C library.
+bool          clockSet          = false;
+unsigned long clockSetAt        = 0;
 unsigned long lastGpsUpdate    = 0;
 
 // --- Cached battery state (written only by pollBattery) ---
@@ -336,6 +660,10 @@ bool          shapeIsLine     = false;
 String        currentPolygonCoords   = "";
 String        currentPolygonWeed     = "";
 String        currentPolygonControl  = "";
+// The EcoSync ids pinned at shape start, for the same reason the names are:
+// a slot changed mid-polygon must not relabel the shape it is already drawing.
+String        pinnedSpeciesId        = "";
+String        pinnedMethodId         = "";
 int           vertexCount     = 0;
 unsigned long polyStartTime   = 0;
 unsigned long lastPolySampleTime = 0;
@@ -406,12 +734,63 @@ volatile unsigned long isrFirstLow    = 0;       // first LOW of the closure in 
 volatile unsigned long isrLastEdge    = 0;       // most recent edge, of either direction
 portMUX_TYPE           triggerMux     = portMUX_INITIALIZER_UNLOCKED;
 
+// --- A QUEUE of finished presses ------------------------------------------
+//
+// The scheme above keeps ONE closure in progress. That is correct as long as
+// the loop comes back before the next press begins, and on 24 Nov it did not:
+// an EcoSync upload of 902 records held loop() for the duration, and every
+// press made during it folded into a single closure - isrFirstLow from the
+// first squeeze, isrLastEdge from the last release of the last squeeze. Three
+// presses became one point with an implausible duration. From the field that
+// looks exactly like a pad that has stopped working, which is what was
+// reported, and the dashboard said nothing because nothing had failed.
+//
+// So the ISR now notices when a falling edge arrives after the previous
+// closure has already gone quiet for the settle time, and queues the finished
+// one instead of letting the new one absorb it.
+//
+// This is NOT the edge pairing that failed on 7 Nov. Nothing is paired: a
+// closure still ends by going quiet, never by a rising edge. The only new
+// judgement is "this falling edge is too late to belong to the last closure",
+// using the same gap the loop already uses to decide a closure is over - so
+// the two agree by construction. Contact and release chatter sits within a few
+// milliseconds and cannot open a new press; a pin resting LOW for 300 ms
+// generates no edges at all and so is not affected.
+//
+// A literal, not triggerReleaseSettleMs, so the ISR reads no flash constant.
+#define ISR_PRESS_GAP_MS 60
+// 32 entries, 512 bytes of DRAM. Sixteen was enough for the 1.5 s slices the
+// upload now takes, but a simulation of twenty presses behind a ten-second
+// stall dropped four of them, and the cost of never having to think about that
+// again is a quarter of a kilobyte.
+#define PRESS_QUEUE_LEN  32
+volatile unsigned long pressQFirst[PRESS_QUEUE_LEN];
+volatile unsigned long pressQLast [PRESS_QUEUE_LEN];
+volatile uint8_t       pressQHead    = 0;        // next to be read by loop()
+volatile uint8_t       pressQTail    = 0;        // next to be written by the ISR
+volatile unsigned long pressQDropped = 0;        // queue full - reported, never silent
+
 void IRAM_ATTR triggerISR() {
   unsigned long now = millis();
   portENTER_CRITICAL_ISR(&triggerMux);
   triggerLatched = true;
-  isrLastEdge    = now;
-  if (digitalRead(TRIGGER_PIN) == LOW && isrFirstLow == 0) isrFirstLow = now;
+  bool low = (digitalRead(TRIGGER_PIN) == LOW);
+  if (low && isrFirstLow != 0 && (now - isrLastEdge) >= ISR_PRESS_GAP_MS) {
+    // The closure in progress has been quiet longer than the settle time, so
+    // it is finished and this edge opens a new one. Bank the old one.
+    uint8_t nxt = (uint8_t)((pressQTail + 1) % PRESS_QUEUE_LEN);
+    if (nxt == pressQHead) {
+      pressQDropped = pressQDropped + 1;   // sixteen presses behind a stall
+    } else {
+      pressQFirst[pressQTail] = isrFirstLow;
+      pressQLast [pressQTail] = isrLastEdge;
+      pressQTail = nxt;
+    }
+    isrFirstLow = now;
+  } else if (low && isrFirstLow == 0) {
+    isrFirstLow = now;
+  }
+  isrLastEdge = now;               // after the comparison above, never before
   portEXIT_CRITICAL_ISR(&triggerMux);
 }
 
@@ -527,6 +906,12 @@ unsigned long lastLogTime         = 0;
 bool          apMode          = false;
 unsigned long lastWifiAttempt = 0;
 String        caCert          = "";   // PEM loaded from SD; blank = insecure fallback
+// Anchors for the platform host. Blank = fall back to the core's root bundle,
+// which is what every build before this one used unconditionally.
+String        ecosyncCa       = "";
+// Flipped when an attempt fails, so a unit is never stranded by whichever of
+// the two is wrong on the day. See ecosyncTlsOpen().
+bool          ecosyncCaFallback = false;
 
 // --- NMEA relay state ---
 WiFiServer nmeaServer(10110);
@@ -587,7 +972,51 @@ unsigned long triggerRefused    = 0;
 
 // How long the pad must be held shut before a press counts. Lives in
 // config.txt so it can be tuned in the paddock by feel instead of by reflash.
-unsigned long triggerHoldMs     = 150;
+// 80 ms, measured, not guessed.
+//
+// Was 150. On 20 Nov a bench run of 20 deliberate pad presses on 003 measured
+// 89-125 ms (median 104), while accidental brushes measured 5-6 ms. 150 would
+// have refused EVERY one of those presses, which is exactly what cost two days
+// in the field - 003 was running 250 and logging nothing.
+//
+// The two populations are 83 ms apart, so anything from 7 to 88 ms separates
+// them. 80 is validated at 20/20 accepted, 0 false accepts.
+//
+// Note a pad TAP is the shortest press this device ever sees. A spray-gun
+// squeeze lasts as long as the operator is spraying, so a unit used only on a
+// gun would never have found this. Units do both, so the tap is the case that
+// sets the number.
+//
+// If a lighter presser ever turns up, 50 is the next step down - still 44 ms
+// clear of the brush population. Do not go back up without measuring.
+unsigned long triggerHoldMs     = 80;
+
+// --- Dashboard trigger, and the fault it exists for -------------------------
+//
+// The trigger line can fail STUCK LOW - a pad resting compressed, a pinched
+// cable shorting red to black, a pull-up resistor on the wrong rail. When it
+// does, the unit stops logging SILENTLY: a press is only ever completed when
+// the pin reads HIGH again, so nothing is refused, no counter moves, and Last
+// Action keeps saying the system is armed and ready. 003 lost most of a working
+// day to that on 20 Nov before anyone looked at the Trigger: line.
+//
+// Two answers, both here:
+//   webTriggerPending  - a press raised by the dashboard, so a unit with a dead
+//                        pad can still capture. Consumed once, in the same
+//                        place the hardware press is handled, so it inherits
+//                        the whole path: safety, GPS gate, de-duplication,
+//                        polygon and line handling, counters.
+//   triggerStuck       - says so on screen instead of failing quietly.
+//
+// Plain bool, not volatile: the web handler runs from server.handleClient() in
+// loop context, so this is never touched from an interrupt.
+bool          webTriggerPending = false;
+unsigned long triggerLowSince   = 0;
+bool          triggerStuck      = false;
+// In POINT mode a press lasting this long is not a press. Deliberately NOT
+// applied to POLYGON, LINE or CONTINUOUS, where holding the trigger for a long
+// time is exactly what the operator is supposed to be doing.
+const unsigned long TRIGGER_STUCK_MS = 20000;
 
 // Points actually written this session. This is what an operator wants - "how
 // many have I got" - and until now nothing on the dashboard answered it for a
@@ -633,6 +1062,15 @@ unsigned long lastAcceptedPress = 0;
 // was fast relative to a press; if it was not, presses were silently dropped.
 unsigned long loopLastMs = 0;
 unsigned long loopMaxMs  = 0;
+
+// A pass of loop() longer than this goes on the card. 800 ms is comfortably
+// above a normal pass (single-digit milliseconds, or ~120 ms while building the
+// dashboard for a phone) and comfortably below the multi-second stalls that
+// have actually cost records.
+const unsigned long LOOP_STALL_MS = 800;
+unsigned long lastStallLogMs   = 0;
+unsigned long lastBriefLogMs   = 0;
+unsigned long pressQDroppedSeen = 0;   // so a drop is reported once, not forever
 
 // Worst horizontal accuracy seen while the current polygon was open. The WORST,
 // not the mean: "no vertex on this boundary was worse than X" is defensible in
@@ -916,6 +1354,48 @@ static void applyConfigLine(const String &line) {
   else if (k == "esri_poly_url")  { if (v.length()) esriPolygonServiceURL = v; }
   else if (k == "esri_track_url") { if (v.length()) esriTrackServiceURL   = v; }
   else if (k == "esri_line_url")  { if (v.length()) esriLineServiceURL    = v; }
+  else if (k == "job_id")       jobId            = v;
+  else if (k.startsWith("sp") && k.endsWith("_id") && k.length() == 6) {
+    int i = k.charAt(2) - '1';
+    if (i >= 0 && i < NUM_SLOTS) slotSpeciesId[i] = v;
+  }
+  else if (k.startsWith("sp") && k.endsWith("_text")) {
+    int i = k.charAt(2) - '1';
+    if (i >= 0 && i < NUM_SLOTS) slotSpeciesText[i] = v;
+  }
+  else if (k == "survey_mode") surveyMode = v;
+  else if (k == "survey_name") surveyName = v;
+  else if (k.startsWith("act") && k.endsWith("_id") && k.length() == 7) {
+    int i = k.charAt(3) - '1';
+    if (i >= 0 && i < NUM_SLOTS) slotActivityId[i] = v;
+  }
+  else if (k.startsWith("act") && k.endsWith("_shape")) {
+    int i = k.charAt(3) - '1';
+    if (i >= 0 && i < NUM_SLOTS) slotActivityShape[i] = v;
+  }
+  else if (k.startsWith("act") && k.endsWith("_sp")) {
+    int i = k.charAt(3) - '1';
+    if (i >= 0 && i < NUM_SLOTS) slotActivitySpecies[i] = v;
+  }
+  else if (k.startsWith("act") && k.endsWith("_nm")) {
+    int i = k.charAt(3) - '1';
+    if (i >= 0 && i < NUM_SLOTS) slotActivityName[i] = v;
+  }
+  else if (k.startsWith("act") && k.endsWith("_sub")) {
+    int i = k.charAt(3) - '1';
+    if (i >= 0 && i < NUM_SLOTS) slotActivitySub[i] = v;
+  }
+  else if (k.startsWith("rt") && k.length() == 3) {
+    int i = k.charAt(2) - '1';
+    if (i >= 0 && i < NUM_SLOTS) { slotRecordType[i] = v; slotRecordType[i].toLowerCase(); }
+  }
+  else if (k.startsWith("m") && k.endsWith("_id") && k.length() == 5) {
+    int i = k.charAt(1) - '1';
+    if (i >= 0 && i < NUM_SLOTS) slotMethodId[i] = v;
+  }
+  else if (k == "sync_to")      { syncTo = v; syncTo.toLowerCase(); }
+  else if (k == "ecosync_url")  ecosyncUrl       = v;
+  else if (k == "ecosync_key")  ecosyncKey       = v;
   else if (k == "wifi_tx_dbm")   wifiTxDbm       = v.toFloat();
   else if (k == "cpu_mhz")       cpuMhz           = v.toInt();
   else if (k == "ui_refresh")    uiRefreshS       = v.toInt();
@@ -925,13 +1405,36 @@ static void applyConfigLine(const String &line) {
 }
 
 static void sanitiseConfig() {
-  const char* defaultWeed[NUM_SLOTS] = { "Target A", "Target B", "Target C", "Target D" };
   for (int i = 0; i < NUM_SLOTS; i++) {
-    if (slotWeed[i].length() == 0)    slotWeed[i]    = defaultWeed[i];
+    if (slotWeed[i].length() == 0)    slotWeed[i]    = slotDefaultName(i);
     if (slotControl[i].length() == 0) slotControl[i] = "Foliar Spray";
     if (slotMode[i] != "POINT" && slotMode[i] != "CONTINUOUS" &&
         slotMode[i] != "POLYGON" && slotMode[i] != "LINE") {
       slotMode[i] = "POINT";
+    }
+    if (slotRecordType[i] != "treatment" && slotRecordType[i] != "observation") {
+      slotRecordType[i] = "treatment";
+    }
+    // Observations are points only in this build. The platform's activity is
+    // shaped point_or_area, so areas are the next step - but a slot left on
+    // POLYGON with the type switched to observation would quietly write a
+    // treatment polygon, which is worse than refusing the combination.
+    if (slotRecordType[i] == "observation" && slotMode[i] != "POINT") {
+      slotMode[i] = "POINT";
+    }
+    // The shape follows the activity. This is the part that was expected to be
+    // hard and is not: each slot already carries its own capture mode, so an
+    // activity shaped "line" just sets that slot to LINE. point_or_area leaves
+    // the operator's choice alone as long as it is one of the two.
+    if (inSurveyMode() && slotActivityShape[i].length()) {
+      String sh = slotActivityShape[i];
+      if      (sh == "point") slotMode[i] = "POINT";
+      else if (sh == "line")  slotMode[i] = "LINE";
+      else if (sh == "area")  slotMode[i] = "POLYGON";
+      else if (sh == "point_or_area" &&
+               slotMode[i] != "POINT" && slotMode[i] != "POLYGON") {
+        slotMode[i] = "POINT";
+      }
     }
     // A slot with no explicit tuning inherits the old global values, so a card
     // written by earlier firmware behaves exactly as it did before.
@@ -986,6 +1489,15 @@ static void sanitiseConfig() {
   // record in gps_accuracy_m and filtered in ArcGIS, where the decision is
   // reversible. A tight gate here throws data away in the scrub, permanently,
   // with nothing to show it happened - which is exactly what 2.0 m did.
+  // An unreadable or missing sync_to falls back to esri, never to ecosync, so
+  // an existing unit cannot silently stop uploading because of a bad config.
+  if (syncTo != "esri" && syncTo != "ecosync" && syncTo != "both") syncTo = "esri";
+  ecosyncUrl.trim();
+  ecosyncKey.trim();
+  // DELIBERATELY NO FALLBACK when the URL or key is missing. See ecosyncReady().
+  // The unit stays in the mode it was told to be in, uploads nowhere, and says
+  // so on the dashboard. Everything keeps being written to the card.
+
   if (gpsMaxAccM <= 0.0 || gpsMaxAccM > 100.0) gpsMaxAccM = 15.0;
   if (polyMinVertexM < 0.0 || polyMinVertexM > 100.0) polyMinVertexM = 2.0;
   if (polySimplifyM < 0.0 || polySimplifyM > 50.0)    polySimplifyM = 2.0;
@@ -999,7 +1511,8 @@ static void sanitiseConfig() {
   // 0 is legal and means "do not measure at all" - accept on the edge, the way
   // the build that ran a 1,174-point day did. It is the fallback if duration
   // measurement ever misbehaves in the field again.
-  if (triggerHoldMs != 0 && (triggerHoldMs < 20 || triggerHoldMs > 2000)) triggerHoldMs = 150;
+  // Falls back to the same measured 80 ms as the compiled default, not 150.
+  if (triggerHoldMs != 0 && (triggerHoldMs < 20 || triggerHoldMs > 2000)) triggerHoldMs = 80;
   if (wifiTxDbm < 2.0 || wifiTxDbm > 19.5)            wifiTxDbm = 8.5;
   if (nmeaPort < 1024 || nmeaPort > 65535)            nmeaPort = 10110;
   // Only these three are valid ESP32 crystal-derived speeds, and Wi-Fi will not
@@ -1205,6 +1718,8 @@ bool saveConfigToSD() {
   f.println("# lower it if deliberate presses are being missed. 20-2000, or 0 to");
   f.println("# turn the duration check off and log on the edge.");
   f.println("trigger_hold_ms=" + String(triggerHoldMs));
+  f.println("survey_mode=" + surveyMode);
+  f.println("survey_name=" + surveyName);
   f.println("");
   f.println("# Where records are posted. All four have a built-in default, so");
   f.println("# leaving a key out - or blank - keeps the compiled value. Set one");
@@ -1213,6 +1728,22 @@ bool saveConfigToSD() {
   f.println("esri_poly_url="  + esriPolygonServiceURL);
   f.println("esri_track_url=" + esriTrackServiceURL);
   f.println("esri_line_url="  + esriLineServiceURL);
+  f.println("job_id="         + jobId);
+  for (int i = 0; i < NUM_SLOTS; i++) {
+    String n = String(i + 1);
+    f.println("sp" + n + "_id="   + slotSpeciesId[i]);
+    f.println("sp" + n + "_text=" + slotSpeciesText[i]);
+    f.println("m"  + n + "_id="   + slotMethodId[i]);
+    f.println("rt" + n + "="      + slotRecordType[i]);
+    f.println("act" + n + "_id="    + slotActivityId[i]);
+    f.println("act" + n + "_shape=" + slotActivityShape[i]);
+    f.println("act" + n + "_sp="    + slotActivitySpecies[i]);
+    f.println("act" + n + "_nm="    + slotActivityName[i]);
+    f.println("act" + n + "_sub="   + slotActivitySub[i]);
+  }
+  f.println("sync_to="        + syncTo);
+  f.println("ecosync_url="    + ecosyncUrl);
+  f.println("ecosync_key="    + ecosyncKey);
   f.flush();
   f.close();
 
@@ -1246,6 +1777,10 @@ bool saveConfigToSD() {
 }
 
 void loadConfigFromSD() {
+  // Before anything is read, so the file only has to mention what differs and
+  // slotA/slotB start at the -1 sentinel rather than a zero that would read as
+  // "the operator deliberately set this to nothing".
+  slotDefaults();
   if (!sdReady) {
     Serial.println("No SD card - running on built-in defaults.");
     sanitiseConfig();
@@ -1355,6 +1890,70 @@ void loadCaCertFromSD() {
   Serial.println("TLS root certificate loaded from SD (" + String(caCert.length()) + " bytes).");
 }
 
+// The EcoSync platform's own anchors, and the reason they exist.
+//
+// 2 Dec 2026. 001 and 003 both failing, in 544 ms:
+//
+//   esp-x509-crt-bundle: PK verify failed with error 0x4290
+//   esp-x509-crt-bundle: Certificate matched but signature verification failed
+//
+// Half a second is not a timeout, a lost packet or a short heap - all three of
+// which were chased first. The handshake got the certificate and rejected it.
+//
+// The chain is: leaf -> WE1 (Google Trust Services) -> GlobalSign ECC Root
+// CA - R4. That root was REISSUED with a new key under the SAME subject name.
+// The core's bundle stores one key per subject name, and the one it holds is
+// the other R4. So it finds a root whose name matches, checks the signature
+// with the wrong key, and reports it as a trust failure - which sends you
+// looking at the network for a day.
+//
+// Anchoring on WE1 ends it: WE1 signs the leaf, so verification terminates
+// there and no root is consulted at all. The real R4 is included as well, for
+// a node that serves a chain built the other way. Both came out of a
+// Windows-validated chain, not off the wire here.
+//
+// On the card rather than in flash, so Google rotating WE1 in 2029 is a file
+// copy and not a reflash of every unit in the field.
+void loadEcosyncCaFromSD() {
+  ecosyncCa = "";
+  const char *path = nullptr;
+  if (sdReady) {
+    if      (SD.exists(ECOSYNC_CA_PATH))     path = ECOSYNC_CA_PATH;
+    else if (SD.exists(ECOSYNC_CA_PATH_WEB)) path = ECOSYNC_CA_PATH_WEB;
+  }
+  if (!path) {
+    Serial.println("EcoSync TLS: no ecosync_ca.pem on the card (looked in / and "
+                   "/web) - using the core root bundle, see the note on "
+                   "GlobalSign ECC Root CA - R4.");
+    return;
+  }
+  File f = SD.open(path, FILE_READ);
+  if (!f) return;
+  ecosyncCa.reserve(f.size() + 8);
+  while (f.available()) ecosyncCa += (char)f.read();
+  f.close();
+  int begin = ecosyncCa.indexOf("-----BEGIN CERTIFICATE-----");
+  if (begin < 0) {
+    Serial.println("EcoSync TLS: /ecosync_ca.pem is not a PEM certificate - ignoring.");
+    ecosyncCa = "";
+    return;
+  }
+  // Drop anything before the first marker. The file carries a header saying
+  // what these anchors are and why, which is worth having on the card where
+  // nobody has the conversation that produced them - but mbedTLS's parser is
+  // the one that has to read it, and this costs nothing.
+  if (begin > 0) ecosyncCa.remove(0, begin);
+  int nCerts = 0, at = 0;
+  while ((at = ecosyncCa.indexOf("-----BEGIN CERTIFICATE-----", at)) >= 0) { nCerts++; at += 27; }
+  Serial.println("EcoSync TLS: pinned anchors loaded from " + String(path) +
+                 " (" + String(ecosyncCa.length()) + " bytes, " +
+                 String(nCerts) + " certificates).");
+  if (nCerts < 2) {
+    Serial.println("EcoSync TLS: expected 2 - the file should hold WE1 and the "
+                   "GlobalSign ECC Root CA - R4 that actually signed it.");
+  }
+}
+
 // ==========================================
 // 6. SD RECORD FUNCTIONS
 // ==========================================
@@ -1374,19 +1973,57 @@ int countRecords(const char *path) {
 
 // Recover the true backlog after a power cycle. Without this the dashboard
 // reports zero unsynced records while data is still sitting on the card.
+// Rows in a queue file that come AFTER a byte offset.
+//
+// The ArcGIS path rewrites the pending files as it syncs, so counting rows is a
+// true count of what is left. The EcoSync path deliberately never rewrites a
+// CSV - /ecosync.pos tracks the position instead - so counting rows there would
+// report everything ever logged as unsynced, which is what the dashboard did:
+// "SUCCESS! 2 sent" directly above "Unsynced: 2 Pts".
+int countRecordsAfter(const char *path, long offset) {
+  if (!sdReady || !SD.exists(path)) return 0;
+  File f = SD.open(path, FILE_READ);
+  if (!f) return 0;
+  if (offset > 0 && offset <= (long)f.size()) f.seek(offset);
+  int n = 0;
+  while (f.available()) {
+    String l = f.readStringUntil('\n');
+    l.trim();
+    if (l.length()) n++;
+  }
+  f.close();
+  return n;
+}
+
 void recoverUnsyncedCounts() {
-  unsyncedPoints   = countRecords(PENDING_PTS);
-  unsyncedPolygons = countRecords(PENDING_POLY);
-  unsyncedTrack    = countRecords(PENDING_TRACK);
-  unsyncedLines    = countRecords(PENDING_LINE);
-  if (unsyncedPoints || unsyncedPolygons || unsyncedTrack || unsyncedLines) {
+  if (syncEcosyncOn() && !syncEsriOn()) {
+    // EcoSync-only: what is left is what sits past the acknowledged offset.
+    unsyncedPoints   = countRecordsAfter(PENDING_PTS,  posPts);
+    unsyncedPolygons = countRecordsAfter(PENDING_POLY, posPoly);
+    unsyncedLines    = countRecordsAfter(PENDING_LINE, posLine);
+    unsyncedTrack    = countRecordsAfter(PENDING_TRACK, posTrack);
+    unsyncedSurveys  = countRecordsAfter(PENDING_SURVEY, posSurvey);
+  } else {
+    unsyncedPoints   = countRecords(PENDING_PTS);
+    unsyncedPolygons = countRecords(PENDING_POLY);
+    unsyncedTrack    = countRecords(PENDING_TRACK);
+    unsyncedLines    = countRecords(PENDING_LINE);
+    // Never uploaded by the ArcGIS path - surveys exist only on EcoSync - but
+    // counted so the dashboard cannot quietly hide records sitting on a card.
+    unsyncedSurveys  = countRecords(PENDING_SURVEY);
+  }
+  if (unsyncedPoints || unsyncedPolygons || unsyncedTrack || unsyncedLines ||
+      unsyncedSurveys) {
     Serial.println("Recovered backlog: " + String(unsyncedPoints) + " points, " +
                    String(unsyncedTrack) + " track, " +
                    String(unsyncedPolygons) + " polygons, " +
-                   String(unsyncedLines) + " lines pending sync.");
+                   String(unsyncedLines) + " lines, " +
+                   String(unsyncedSurveys) + " observations pending sync.");
     lastSyncStatus = String(unsyncedPoints) + " pts / " + String(unsyncedTrack) +
                      " trk / " + String(unsyncedPolygons) + " polys / " +
-                     String(unsyncedLines) + " lines awaiting sync";
+                     String(unsyncedLines) + " lines";
+    if (unsyncedSurveys) lastSyncStatus += " / " + String(unsyncedSurveys) + " obs";
+    lastSyncStatus += " awaiting sync";
   }
 }
 
@@ -1404,19 +2041,56 @@ bool saveRecordLocally(String weed, double lat, double lon, unsigned long epochT
   // so they are kept apart from the moment they are written. It also means a
   // track sync failing cannot hold up the spot records.
   bool isTrack = (strcmp(captureMode, "CONTINUOUS") == 0);
-  File dataFile = SD.open(isTrack ? PENDING_TRACK : PENDING_PTS, FILE_APPEND);
+  // An observation is a different KIND of record, not a point with a flag, so
+  // it goes to its own queue and its own offset. That also means a survey
+  // upload failing cannot hold up the treatment records, which are the ones a
+  // spray report is built from.
+  // Which activity, if any, this slot writes. In a survey it is the activity
+  // the operator chose; in weed mode it is the single "Weed observation"
+  // activity, and only when the slot is set to Observation. Anything with an
+  // activity is a survey record and goes to its own queue.
+  String actId = "";
+  if (!isTrack) {
+    if (inSurveyMode() && slotActivityId[currentSlot].length()) {
+      actId = slotActivityId[currentSlot];
+    } else if (slotRecordType[currentSlot] == "observation" &&
+               weedObsActivityId.length() > 0) {
+      actId = weedObsActivityId;
+    }
+  }
+  bool isSurvey = actId.length() > 0;
+  const char *path = isSurvey ? PENDING_SURVEY : (isTrack ? PENDING_TRACK : PENDING_PTS);
+  File dataFile = SD.open(path, FILE_APPEND);
   if (!dataFile) return false;
   // Commas are stripped so the CSV cannot be split incorrectly.
   weed.replace(",", " ");
   controlType.replace(",", " ");
   String job = currentJobNumber; job.replace(",", " ");
+  // The EcoSync ids, appended so the POST can send real references rather than
+  // names the office has to match up by hand. Written for the slot that is
+  // ACTIVE at the moment of capture, not resolved later - a slot edited after a
+  // day's work must not relabel that day's records.
+  // In a survey the species comes from the ACTIVITY - "Signs - rabbit warren"
+  // is fixed to Rabbit - not from the weed drop-down, which is not shown.
+  String spId = (inSurveyMode() && slotActivitySpecies[currentSlot].length())
+              ? slotActivitySpecies[currentSlot]
+              : slotSpeciesId[currentSlot];
+  spId.replace(",", " ");
+  String mId  = slotMethodId[currentSlot];   mId.replace(",", " ");
+  String jId  = jobId;                       jId.replace(",", " ");
+  // Column 12 is the activity id, empty for a treatment. Appended, so a card
+  // written by an earlier build still parses - csvField simply finds no
+  // thirteenth field.
+  actId.replace(",", " ");
   dataFile.println(weed + "," + String(lat, 6) + "," + String(lon, 6) + "," +
                    String(epochTime) + "," + job + "," + controlType + "," +
                    String(accuracyM, 2) + "," +
-                   String(runId) + "," + String(captureMode));
+                   String(runId) + "," + String(captureMode) + "," +
+                   spId + "," + mId + "," + jId + "," + actId);
   dataFile.close();
-  if (isTrack) unsyncedTrack++;
-  else         unsyncedPoints++;
+  if (isSurvey)     unsyncedSurveys++;
+  else if (isTrack) unsyncedTrack++;
+  else              unsyncedPoints++;
   return true;
 }
 
@@ -1428,8 +2102,16 @@ bool savePolygonLocally(String weed, String coords, unsigned long epochTime,
   weed.replace("|", " ");
   controlType.replace("|", " ");
   String job = currentJobNumber; job.replace("|", " ");
+  // The EcoSync ids, appended so the POST can send real references rather than
+  // names the office has to match up by hand. Written for the slot that is
+  // ACTIVE at the moment of capture, not resolved later - a slot edited after a
+  // day's work must not relabel that day's records.
+  String spId = pinnedSpeciesId;  spId.replace("|", " ");
+  String mId  = pinnedMethodId;   mId.replace("|", " ");
+  String jId  = jobId;            jId.replace("|", " ");
   dataFile.println(weed + "|" + coords + "|" + String(epochTime) + "|" + job +
-                   "|" + controlType + "|" + String(accuracyM, 2));
+                   "|" + controlType + "|" + String(accuracyM, 2) + "|" +
+                   spId + "|" + mId + "|" + jId);
   dataFile.close();
   unsyncedPolygons++;
   return true;
@@ -1445,8 +2127,16 @@ bool saveLineLocally(String weed, String coords, unsigned long epochTime,
   weed.replace("|", " ");
   controlType.replace("|", " ");
   String job = currentJobNumber; job.replace("|", " ");
+  // The EcoSync ids, appended so the POST can send real references rather than
+  // names the office has to match up by hand. Written for the slot that is
+  // ACTIVE at the moment of capture, not resolved later - a slot edited after a
+  // day's work must not relabel that day's records.
+  String spId = pinnedSpeciesId;  spId.replace("|", " ");
+  String mId  = pinnedMethodId;   mId.replace("|", " ");
+  String jId  = jobId;            jId.replace("|", " ");
   dataFile.println(weed + "|" + coords + "|" + String(epochTime) + "|" + job +
-                   "|" + controlType + "|" + String(accuracyM, 2));
+                   "|" + controlType + "|" + String(accuracyM, 2) + "|" +
+                   spId + "|" + mId + "|" + jId);
   dataFile.close();
   unsyncedLines++;
   return true;
@@ -1487,6 +2177,34 @@ void pollGPS() {
   // Anything before 2020 means the module has not solved time yet.
   live_time_valid = (epoch > 1577836800UL);
   live_epoch      = live_time_valid ? epoch : 0;
+
+  // Push GNSS time into the SYSTEM clock, not just our own variable.
+  //
+  // Nothing has ever done this. The unit knows the time to the second - it
+  // stamps every record and every event with it - while the C library
+  // underneath still believes it is 1970, because settimeofday() appeared
+  // nowhere in this firmware.
+  //
+  // That is not cosmetic. mbedTLS checks notBefore and notAfter against the
+  // system clock, and a clock reading 1970 makes every certificate on earth
+  // "not yet valid". Verification then returns -9984, which is precisely what
+  // the pinned anchors reported on 2 Dec - against certificates that openssl
+  // verifies without complaint.
+  //
+  // Re-set hourly as well as once: the ESP32's clock drifts, and a long day
+  // in the field is long enough to matter at the edges of a validity window.
+  if (live_time_valid && (!clockSet || now - clockSetAt > 3600000UL)) {
+    struct timeval tv;
+    tv.tv_sec  = (time_t)epoch;
+    tv.tv_usec = 0;
+    settimeofday(&tv, nullptr);
+    if (!clockSet) {
+      Serial.println("System clock set from GNSS (epoch " + String(epoch) +
+                     "). TLS can check certificate dates from here.");
+    }
+    clockSet   = true;
+    clockSetAt = now;
+  }
 
   lastGpsUpdate = now;
 }
@@ -1720,6 +2438,8 @@ void startPolygonAt(double lat, double lon, unsigned long epoch) {
   currentPolygonCoords.reserve(POLY_COORD_RESERVE);
   currentPolygonWeed    = currentWeed;          // pin the target at start time
   currentPolygonControl = currentControlType;   // and its control method
+  pinnedSpeciesId       = slotSpeciesId[currentSlot];   // and the ids behind them
+  pinnedMethodId        = slotMethodId[currentSlot];
   vertexCount          = 0;
   polyStartTime        = epoch;
   lastPolySampleTime   = millis();
@@ -2243,6 +2963,64 @@ void recordBoot() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// The event log
+// ---------------------------------------------------------------------------
+// Faults happen where the serial cable is not.
+//
+// Every diagnostic this firmware has gained was added after a day was lost to
+// a fault nobody could see, and each time the answer arrived through
+// Serial.println - which means it arrived only if the unit happened to be on
+// the bench with monitor.bat running. The faults that matter happen in the
+// paddock. On 24 Nov the pad stopped logging at the end of a 2069-point day
+// and there was nothing to read afterwards: no serial, no dashboard history,
+// and the dashboard's own "Last Action" is one line that the next event
+// overwrites.
+//
+// So the interesting events go to the card as well, with a timestamp and the
+// heap, and /events reads them back on the phone. A fault now leaves evidence
+// where the fault happened.
+//
+// Deliberately NOT every event. This is appended on the SD card during
+// spraying, and a log that writes on every pass of loop() would itself become
+// the stall it is meant to record. Only: stalls over the threshold, refused
+// presses, queue drops, sync failures and slices, and boots.
+const char*  EVENTS_PATH       = "/events.log";
+const char*  EVENTS_PREV_PATH  = "/events.prev.log";
+const size_t EVENTS_MAX_BYTES  = 65536;      // ~700 lines, two generations kept
+unsigned long eventsWritten    = 0;
+
+void logEvent(const String &kind, const String &detail) {
+  if (!sdReady) return;
+
+  // Rotate on size, keeping one previous generation. Two 64 KB files is
+  // nothing on the card and it means a fault in the morning is still readable
+  // after a busy afternoon.
+  File sz = SD.open(EVENTS_PATH, FILE_READ);
+  if (sz) {
+    size_t bytes = sz.size();
+    sz.close();
+    if (bytes >= EVENTS_MAX_BYTES) {
+      SD.remove(EVENTS_PREV_PATH);
+      SD.rename(EVENTS_PATH, EVENTS_PREV_PATH);
+    }
+  }
+
+  File f = SD.open(EVENTS_PATH, FILE_APPEND);
+  if (!f) return;
+  // epoch,uptime_ms,boot,kind,detail,heap
+  //
+  // Both clocks on purpose. live_epoch is 0 until the GNSS has a fix, and the
+  // events most worth having are sometimes the ones from before that - so
+  // uptime is always there to order them by, and the epoch pins them to a real
+  // time once there is one.
+  f.println(String(live_epoch) + "," + String(millis()) + "," +
+            String(bootCount) + "," + kind + "," + detail + "," +
+            String(ESP.getFreeHeap()));
+  f.close();
+  eventsWritten++;
+}
+
 // Appended after the SD card is up, so a fault that happens in the paddock
 // with nobody watching still leaves evidence on the card.
 void logBootToSD() {
@@ -2252,7 +3030,15 @@ void logBootToSD() {
   f.println(String(bootCount) + "," + String(bootResetCode) + "," +
             bootResetReason + "," + String(FIRMWARE_BUILD));
   f.close();
+
+  // Also into the event log, so a tail of /events always identifies the build
+  // it came from and shows where a restart interrupted the day. Without this
+  // marker a reboot is invisible in the log and the entries either side of it
+  // read as one continuous run.
+  logEvent("boot", "#" + String(bootCount) + " " + bootResetReason +
+                   " / " + String(FIRMWARE_BUILD));
 }
+
 
 String uptimeText() {
   unsigned long s = millis() / 1000UL;
@@ -2345,7 +3131,38 @@ void handleRoot() {
   // Every refresh is a full page rebuild plus a Wi-Fi transmit. At 2 s, a phone
   // left open on this page all day was a continuous load for no benefit.
   html += "<meta http-equiv='refresh' content='" + String(uiRefreshS) + "'>";
-  html += "<style>body { background-color: " + bgColor + "; color: white; text-align: center; font-family: sans-serif; padding-top: 3vh; font-size: 1.1em; font-weight: bold; }</style>";
+  // Matched to the EcoSync Platform: near-black page, panels a shade lighter
+  // with a soft border and round corners, one green for the primary action,
+  // and nothing shouting in capitals.
+  //
+  // The state colour used to BE the page background, and that is worth keeping
+  // - this unit's state has been read from across the ute more than once. So it
+  // moves to a band under the header rather than disappearing: same signal,
+  // still legible in sunlight, and the rest of the page can look like the
+  // platform.
+  html += "<style>"
+          ":root{--bg:#14171a;--panel:#1d2126;--line:#2c3238;--text:#e9edf1;"
+          "--muted:#98a2ad;--green:#22c55e;}"
+          "body{background:var(--bg);color:var(--text);text-align:center;"
+          "font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;"
+          "padding-top:10px;font-size:1.05em;margin:0 0 18px 0;}"
+          ".band{background:" + bgColor + ";color:#0c1116;margin:10px 0 12px 0;"
+          "padding:10px 8px;font-weight:700;letter-spacing:.5px;}"
+          ".band h1{margin:0;font-size:1.45em;}"
+          ".tile{display:inline-block;background:var(--panel);"
+          "border:1px solid var(--line);border-radius:10px;"
+          "padding:12px 22px;margin:4px auto 14px auto;}"
+          ".tile .n{font-size:1.6em;font-weight:700;color:var(--text);}"
+          ".tile .l{font-size:.7em;color:var(--muted);font-weight:400;}"
+          ".btn{display:inline-block;text-decoration:none;border-radius:8px;"
+          "padding:13px 26px;font-size:.95em;font-weight:600;margin-bottom:9px;"
+          "background:var(--panel);color:var(--text);border:1px solid var(--line);}"
+          ".btn.primary{background:var(--green);color:#07130c;border-color:var(--green);}"
+          ".tgt{flex:0 0 44%;background:var(--panel);color:var(--text);"
+          "padding:11px 5px;margin:3px;text-decoration:none;border-radius:10px;"
+          "border:1px solid var(--line);font-size:.9em;font-weight:700;}"
+          ".tgt.on{background:#14432a;border:2px solid var(--green);}"
+          "</style>";
   html += "</head><body>";
 
   html += "<p style='text-align: right; margin: 0 20px 5px 0; color: " + batColor + "; font-size: 0.9em;'>\xF0\x9F\x94\x8B " + batText + "</p>";
@@ -2357,13 +3174,13 @@ void handleRoot() {
   // binary flashed would read "002" while posting everything as 001. Shown
   // beside the build for the same reason - between them, a unit that is not
   // what you think it is becomes obvious instead of silent.
-  html += "<h3 style='color:black; margin: 0; font-size: 0.9em; letter-spacing: 1px;'>" +
+  html += "<h3 style='color:var(--muted); margin: 0; font-size: 0.9em; letter-spacing: 1px;'>" +
           String(currentJobID) + "</h3>";
-  html += "<p style='color:black; margin:0; font-size:0.6em; opacity:0.7;'>" + String(FIRMWARE_BUILD) + "</p>";
-  html += "<h1 style='margin-bottom: 5px; margin-top: 5px;'>" + statusText + "</h1>";
+  html += "<p style='color:var(--muted); margin:0; font-size:0.6em; opacity:0.7;'>" + String(FIRMWARE_BUILD) + "</p>";
+  html += "<div class='band'><h1>" + statusText + "</h1></div>";
 
-  html += "<p style='margin: 0 0 4px 0; font-size: 0.85em; color: white;'>Accuracy: <span style='background-color: " + accColor + "; color: white; padding: 4px 8px; border-radius: 6px; border: 1px solid white;'>" + accText + "</span></p>";
-  html += "<p style='margin: 0 0 12px 0; font-size: 0.7em; color: black; font-weight: normal;'>Sats: " + String(live_siv) + " &nbsp; Fix type: " + String(live_fix_type) + " &nbsp; " + (usable ? "LOGGING ENABLED" : "LOGGING BLOCKED") + "</p>";
+  html += "<p style='margin: 0 0 4px 0; font-size: 0.85em; color: white;'>Accuracy: <span style='background-color: " + accColor + "; color:#07130c; font-weight:700; padding: 4px 9px; border-radius: 6px;'>" + accText + "</span></p>";
+  html += "<p style='margin: 0 0 12px 0; font-size: 0.7em; color:var(--muted); font-weight: normal;'>Sats: " + String(live_siv) + " &nbsp; Fix type: " + String(live_fix_type) + " &nbsp; " + (usable ? "LOGGING ENABLED" : "LOGGING BLOCKED") + "</p>";
 
   // A restart always lands here with the safety ON, because systemArmed starts
   // false. Say so loudly - otherwise it reads as the safety engaging by itself,
@@ -2389,15 +3206,24 @@ void handleRoot() {
   // POST, not a link. A GET that changes state can be fired by a browser
   // prefetch with no user action - see isSpeculativeRequest().
   html += "<form method='POST' action='/toggleSafety' style='margin:0 0 10px 0;'>";
-  html += "<button type='submit' style='background-color:" + lockBtnColor + "; color:white; padding:10px 20px; border-radius:8px; font-size:0.9em; border:2px solid white; font-weight:bold; font-family:inherit; cursor:pointer;'>" + lockBtnText + "</button>";
+  html += "<button type='submit' style='background-color:" + lockBtnColor + "; color:#07130c; padding:11px 22px; border-radius:8px; font-size:0.9em; border:0; font-weight:700; font-family:inherit; cursor:pointer;'>" + lockBtnText + "</button>";
   html += "</form>";
-  html += "<hr style='width:80%; border-color:white; margin: 10px auto;'>";
+  html += "<hr style='width:84%; border:0; border-top:1px solid var(--line); margin: 12px auto;'>";
 
-  html += "<h3 style='color:black; margin-bottom: 2px;'>Active Target: <span id='tgtname'>" +
+  html += "<h3 style='color:var(--text); margin-bottom: 2px;'>Active Target: <span id='tgtname'>" +
           htmlEscape(currentWeed) + "</span></h3>";
-  html += "<h4 style='color:white; margin: 0 0 5px 0; font-size:0.8em;'>Control: " + htmlEscape(currentControlType) + "</h4>";
+  // Same white as the treatment line. Yellow was unreadable against the
+  // status background, and the word itself is the signal - it does not need a
+  // colour as well.
+  if (inSurveyMode()) {
+    html += "<h4 style='color:white; margin: 0 0 5px 0; font-size:0.8em;'>" + htmlEscape(currentControlType) + "</h4>";
+  } else if (slotRecordType[currentSlot] == "observation") {
+    html += "<h4 style='color:white; margin: 0 0 5px 0; font-size:0.8em;'>Observation</h4>";
+  } else {
+    html += "<h4 style='color:white; margin: 0 0 5px 0; font-size:0.8em;'>Control: " + htmlEscape(currentControlType) + "</h4>";
+  }
   html += "<h4 style='color:white; margin-top: 0; margin-bottom: 5px;'>Job Number: " + htmlEscape(currentJobNumber) + "</h4>";
-  html += "<h4 style='color:black; margin-top: 0; margin-bottom: 10px;'>Mode: " + loggingMode;
+  html += "<h4 style='color:var(--muted); margin-top: 0; margin-bottom: 10px;'>Mode: " + loggingMode;
   if (polygonActive) {
     html += " (RECORDING " + String(vertexCount) + " pts)";
     // A line has no idle timeout by default, so the only thing that ends it is
@@ -2414,22 +3240,62 @@ void handleRoot() {
   // many for a gloved thumb at arm's length - and it was the source of the
   // "switched mode and lost my weed" confusion. Want the same weed captured two
   // ways? Give it two slots.
+  // The survey picker lives HERE, on the dashboard, not buried in Field Setup.
+  // You have to be able to see what you are recording without opening a
+  // settings page - that was the whole lesson of the observation slot that
+  // looked identical to a treatment slot.
+  if (syncEcosyncOn() && listsLoaded && nSurveys > 0) {
+    html += "<div style='margin:8px auto 2px auto;'>";
+    html += "<span style='font-size:.72em;color:var(--muted);'>Survey</span><br>";
+    html += "<select onchange='location.href=\"/setSurvey?s=\"+this.value' "
+            "style='padding:9px 12px; width:84%; font-size:.95em; text-align:center; "
+            "background:var(--panel); color:var(--text); border:1px solid var(--line); "
+            "border-radius:8px; font-family:inherit;'>";
+    html += "<option value='weed'";
+    if (!inSurveyMode()) html += " selected";
+    html += ">Weed control</option>";
+    for (int i = 0; i < nSurveys; i++) {
+      html += "<option value='" + htmlEscape(listSurveys[i].id) + "'";
+      if (surveyMode == listSurveys[i].id) html += " selected";
+      html += ">" + htmlEscape(listSurveys[i].name) + "</option>";
+    }
+    html += "</select></div>";
+  }
+
   html += "<div style='display:flex; flex-wrap:wrap; justify-content:center; margin:5px auto; width:94%;'>";
   for (int i = 0; i < NUM_SLOTS; i++) {
     bool active = (i == currentSlot);
     html += "<a id='t" + String(i + 1) + "' href='/setTarget?w=" + String(i + 1) +
             "' onclick='return pick(event," + String(i + 1) + ",\"" +
-            jsEscape(slotWeed[i]) + "\")' style='flex:0 0 44%; background-color:";
-    html += active ? "#1abc9c" : "#2980b9";
-    html += "; color:white; padding:10px 4px; margin:3px; text-decoration:none; border-radius:8px; border:3px solid ";
-    html += active ? "white" : "transparent";
-    html += "; font-size:0.9em; font-weight:bold;'>";
-    html += htmlEscape(slotWeed[i]);
-    html += "<br><span style='font-size:0.72em; font-weight:normal; opacity:0.9;'>" + htmlEscape(slotControl[i]) + "</span>";
+            jsEscape(slotTitle(i)) + "\")' class='tgt";
+    html += active ? " on'>" : "'>";
+    html += htmlEscape(slotTitle(i));
+    // An observation has no control method, so showing one is worse than
+    // showing nothing: a slot writing observations looked identical to a slot
+    // writing treatments, which is how a working observation was reported as
+    // "wouldn't log". The record type is the thing you need to see from the
+    // ute, so it is what the button says.
+    // In a survey the second line is the activity's own group - "Signs",
+    // "Direct sighting" - which says more than the word Observation, and the
+    // treatment/observation switch is not shown for surveys anyway.
+    bool obsSlot = (!inSurveyMode() && slotRecordType[i] == "observation");
+    html += "<br><span style='font-size:0.72em; font-weight:normal; opacity:0.9;'>";
+    html += obsSlot ? String("Observation") : htmlEscape(slotSub(i));
+    html += "</span>";
     html += "<br><span style='font-size:0.68em; font-weight:normal; opacity:0.75;'>" + slotMode[i] + "</span>";
     html += "</a>";
   }
   html += "</div>";
+
+  // Change what the SELECTED slot is set to, without Field Setup.
+  //
+  // Under the grid rather than on each button: a per-button pencil is a small
+  // target for a gloved thumb, and a mis-tap there navigates away from the
+  // dashboard mid-spray. One unambiguous control, and pick() keeps its href on
+  // whichever slot is selected so it needs no page load to follow along.
+  html += "<a id='chg' href='/slot?w=" + String(currentSlot + 1) + "' class='btn' "
+          "style='font-size:.8em; padding:9px 18px; margin-top:4px;'>Change target "
+          "<span id='chgl'>" + String((char)('A' + currentSlot)) + "</span></a><br>";
 
   // Target switching without a page load. If fetch fails for any reason the
   // handler falls back to the plain link, so a browser that will not run this
@@ -2439,20 +3305,70 @@ void handleRoot() {
           "if(r.status==409){alert('Line recording - press the trigger to end it first.');return;}"
           "if(!r.ok)throw 0;"
           "for(var i=1;i<=" + String(NUM_SLOTS) + ";i++){var b=document.getElementById('t'+i);"
-          "if(!b)continue;b.style.backgroundColor=(i==n)?'#1abc9c':'#2980b9';"
-          "b.style.borderColor=(i==n)?'white':'transparent';}"
-          "var h=document.getElementById('tgtname');if(h)h.textContent=nm;})"
+          "if(!b)continue;b.className=(i==n)?'tgt on':'tgt';}"
+          "var h=document.getElementById('tgtname');if(h)h.textContent=nm;"
+          "var c=document.getElementById('chg');"
+          "if(c)c.href='/slot?w='+n;"
+          "var cl=document.getElementById('chgl');"
+          "if(cl)cl.textContent=String.fromCharCode(64+n);})"
           ".catch(function(){location.href='/setTarget?w='+n;});return false;}</script>";
 
-  html += "<hr style='width:80%; border-color:white; margin: 10px auto;'>";
-  html += "<p style='font-size: 0.75em; margin:0;'>Unsynced:</p>";
-  html += "<h2 style='font-size: 1.7em; margin: 0;'>" + String(unsyncedPoints) + " Pts";
+  html += "<div class='tile'><div class='n'>" + String(unsyncedPoints) + " Pts";
   if (unsyncedTrack) html += " / " + String(unsyncedTrack) + " Trk";
   html += " / " + String(unsyncedPolygons) + " Polys";
   if (unsyncedLines) html += " / " + String(unsyncedLines) + " Lines";
-  html += "</h2><br>";
-  html += "<a href='/map' style='background-color:#16a085; color:white; padding:12px 25px; text-decoration:none; border-radius:8px; display:inline-block; border:2px solid white; font-size: 0.9em; margin-bottom:8px;'>MAP VIEW</a><br>";
-  html += "<a href='/forceSync' style='background-color:#8e44ad; color:white; padding:12px 25px; text-decoration:none; border-radius:8px; display:inline-block; border:2px solid white; font-size: 0.9em;'>SYNC TO ESRI</a><br><br>";
+  if (unsyncedSurveys) html += " / " + String(unsyncedSurveys) + " Obs";
+  html += "</div><div class='l'>waiting to upload</div></div><br>";
+  // LOG POINT - the pad's understudy.
+  //
+  // Full width and above MAP VIEW because when it is needed it is the only way
+  // to capture anything at all. A plain link, not fetch(): one tap, one press,
+  // and the page reload afterwards is the confirmation that it happened.
+  html += "<a href='/logpoint' class='btn primary'>Log point</a><br>";
+  html += "<a href='/map' class='btn'>Map view</a><br>";
+  // The button names where the records are actually going. A unit set to
+  // EcoSync that still says SYNC TO ESRI is telling the operator something
+  // untrue about their own data, and it is the label they will quote back when
+  // they call to ask why nothing is in the layer.
+  String syncLabel = syncTo == "ecosync" ? "SYNC TO ECOSYNC"
+                   : syncTo == "both"    ? "SYNC BOTH"
+                                         : "SYNC TO ESRI";
+  html += "<a href='/forceSync' class='btn'>" + syncLabel + "</a><br><br>";
+
+  // A stuck trigger line is the one fault that produces NO other symptom: no
+  // refusal, no counter, Last Action still reads "System Armed! Ready." Say it
+  // plainly, and say what to do about it, because the operator's own reading
+  // of the situation will be that the unit is fine.
+  if (triggerStuck) {
+    html += "<div style='background:#c0392b; color:white; padding:8px; margin:8px auto; "
+            "width:86%; border-radius:6px; font-size:0.8em;'>";
+    html += "<b>TRIGGER LINE STUCK</b><br>The pad has read as pressed for over "
+            + String(TRIGGER_STUCK_MS / 1000) + " s without releasing, so no "
+            "press can complete and <b>nothing will log</b>.<br>"
+            "Check the pad is not resting compressed and the cable is not "
+            "pinched. Use <b>LOG POINT</b> above to keep capturing meanwhile.";
+    html += "</div>";
+  }
+
+  // The hold threshold is set too high for how this operator presses.
+  //
+  // Last Action alone is not enough for this one, because it is overwritten by
+  // the next thing that happens and the fault is a steady drip rather than an
+  // event. The condition is deliberately narrow - at least three too-brief
+  // presses AND more of them than accepted ones - which is the signature of a
+  // wrong threshold and not of ordinary brushing. Two stray touches in a day
+  // of good logging stays silent.
+  if (triggerTooBrief >= 3 && triggerTooBrief > triggerAccepted) {
+    html += "<div style='background:#c0392b; color:white; padding:8px; margin:8px auto; "
+            "width:86%; border-radius:6px; font-size:0.8em;'>";
+    html += "<b>" + String(triggerTooBrief) + " presses were too brief to count</b>"
+            " (only " + String(triggerAccepted) + " accepted)<br>"
+            "The hold time is set to <b>" + String(triggerHoldMs) + " ms</b>. "
+            "Last Action shows what each press actually measured - if your "
+            "presses are consistently under the limit, lower it in Advanced "
+            "Settings rather than pressing harder.";
+    html += "</div>";
+  }
 
   // Refused pulls must be impossible to miss. The whole product is hands-free,
   // so a message that only appears on a screen nobody looks at is not a warning.
@@ -2483,8 +3399,8 @@ void handleRoot() {
   if (pointsLogged || polySaved || polyAsPoint || polyDiscarded ||
       continuousRuns || continuousTotal || unsyncedPoints || unsyncedPolygons ||
       unsyncedLines) {
-    html += "<p style='font-size: 0.75em; color:black; margin:6px 0 0 0;'>Captured this session:</p>";
-    html += "<p style='color:black; font-size:0.85em; margin:2px 0 8px 0;'>";
+    html += "<p style='font-size: 0.75em; color:var(--muted); margin:6px 0 0 0;'>Captured this session:</p>";
+    html += "<p style='color:var(--muted); font-size:0.85em; margin:2px 0 8px 0;'>";
     bool first = true;
     if (pointsLogged) {
       html += "<b>" + String(pointsLogged) + " points</b>";
@@ -2519,19 +3435,24 @@ void handleRoot() {
     html += "</p>";
   }
 
-  html += "<p style='font-size: 0.75em; color:black; margin:0;'>Last Action:</p>";
-  html += "<p style='color:black; font-size: 0.9em; margin:3px 0 8px 0;'>" + htmlEscape(lastAction) + "</p>";
+  html += "<p style='font-size: 0.75em; color:var(--muted); margin:0;'>Last Action:</p>";
+  html += "<p style='color:var(--muted); font-size: 0.9em; margin:3px 0 8px 0;'>" + htmlEscape(lastAction) + "</p>";
 
   if (nmeaOut) {
     bool listening = (nmeaClient && nmeaClient.connected());
-    html += "<p style='font-size:0.7em; color:black; font-weight:normal; margin:0 0 4px 0;'>";
+    html += "<p style='font-size:0.7em; color:var(--muted); font-weight:normal; margin:0 0 4px 0;'>";
     html += listening ? "\xF0\x9F\x93\xB1 Phone connected to GNSS feed" : "GNSS feed ready: ";
     if (!listening) html += htmlEscape(nmeaFeedAddresses());
     html += "</p>";
   }
-  html += "<p style='font-size: 0.7em; color:black; font-weight:normal; margin:0 0 4px 0;'>";
+  html += "<p style='font-size: 0.7em; color:var(--muted); font-weight:normal; margin:0 0 4px 0;'>";
   html += "Trigger: " + String(digitalRead(TRIGGER_PIN) == LOW ? "<b>PRESSED</b>" : "released");
   html += " &nbsp;|&nbsp; loop " + String(loopLastMs) + "ms (max " + String(loopMaxMs) + "ms)";
+  {
+    uint8_t q = (uint8_t)((pressQTail - pressQHead + PRESS_QUEUE_LEN) % PRESS_QUEUE_LEN);
+    if (q)             html += " &nbsp;|&nbsp; " + String(q) + " press queued";
+    if (pressQDropped) html += " &nbsp;|&nbsp; <b>" + String(pressQDropped) + " LOST</b>";
+  }
   html += " &nbsp;|&nbsp; " + String(systemArmed ? "ARMED" : "<b>SAFETY ON</b>");
   // Not a warning. Arming the safety to spray something you do not want
   // recorded is a normal way to work, so this reports rather than scolds.
@@ -2544,7 +3465,7 @@ void handleRoot() {
   // the AP, so "the AP shuts down in 4 minutes" is information you can act on -
   // and if you are inside a two-minute window, you very much want to know.
   if (apMode && !apAlways) {
-    html += "<p style='font-size: 0.7em; color:black; font-weight:normal; margin:0 0 4px 0;'>";
+    html += "<p style='font-size: 0.7em; color:var(--muted); font-weight:normal; margin:0 0 4px 0;'>";
     if (apWindowStartedAt != 0) {
       long left = (long)(apWindowSec * 1000.0) - (long)(millis() - apWindowStartedAt);
       html += "Access point <b>window</b>: closes in " + String(left > 0 ? left / 1000 : 0) +
@@ -2562,7 +3483,7 @@ void handleRoot() {
   // restart count was buried on /wifiscan, which is no use for spotting a unit
   // that rebooted mid-run - and the fuel gauge reports %/h directly, which the
   // firmware read and then threw away on a lightning-bolt icon.
-  html += "<p style='font-size: 0.7em; color:black; font-weight:normal; margin:0 0 4px 0;'>";
+  html += "<p style='font-size: 0.7em; color:var(--muted); font-weight:normal; margin:0 0 4px 0;'>";
   html += "Restarts: " + String(bootCount);
   if (bootWasUnexpected) html += " <b>(last: " + htmlEscape(bootResetReason) + ")</b>";
   if (batteryOk) {
@@ -2580,9 +3501,25 @@ void handleRoot() {
   if (!apMode) html += " (hold trigger 5s, safety on)";
   html += "</p>";
 
-  html += "<p style='font-size: 0.7em; color:black; font-weight:normal; margin:0 0 10px 0;'>";
+  html += "<p style='font-size: 0.7em; color:var(--muted); font-weight:normal; margin:0 0 10px 0;'>";
   html += "Accuracy: " + (live_accuracy_m > 0.0 ? String(live_accuracy_m, 1) + " m" : String("--"));
   html += " (limit " + String(gpsMaxAccM, 1) + " m) &nbsp;|&nbsp; Network: " + htmlEscape(networkStatusText());
+  // Which platform this unit is feeding. On a bench with three units on three
+  // different modes, this is the line that stops an afternoon being spent
+  // looking for records in the wrong system.
+  html += " &nbsp;|&nbsp; Sending to: <b>" +
+          String(syncTo == "esri" ? "ArcGIS" : (syncTo == "ecosync" ? "EcoSync" : "both")) +
+          "</b>";
+  // Selected but not usable. Said in red next to the mode rather than hidden in
+  // a log, because in this state NOTHING is uploading and the unsynced count
+  // climbing is the only other clue.
+  if (syncEcosyncOn() && !ecosyncReady()) {
+    html += " <span style='color:#ffd0cc; font-weight:bold;'>EcoSync: no key set</span>";
+  } else if (syncEcosyncOn() && ecosyncAuthFailed) {
+    html += " <span style='color:#ffd0cc; font-weight:bold;'>EcoSync: key not accepted</span>";
+  } else if (syncEcosyncOn()) {
+    html += " &nbsp;|&nbsp; Lists: " + htmlEscape(listsStatus);
+  }
   if (!sdReady) html += " &nbsp;|&nbsp; <span style='color:#c0392b;'>NO SD CARD</span>";
   if (caCert.length() == 0) html += " &nbsp;|&nbsp; TLS unverified";
   // An unprotected Advanced page exposes the API key and Wi-Fi password to
@@ -2592,7 +3529,7 @@ void handleRoot() {
   }
   html += "</p>";
 
-  html += "<a href='/config' style='color:white; font-size:1.2em; text-decoration:underline;'>\xE2\x9A\x99\xEF\xB8\x8F Open Device Configuration</a>";
+  html += "<a href='/config' style='color:var(--green); font-size:1.1em; text-decoration:underline;'>\xE2\x9A\x99\xEF\xB8\x8F Open Device Configuration</a>";
   html += "</body></html>";
 
   server.send(200, "text/html", html);
@@ -2618,6 +3555,71 @@ void handleToggleSafety() {
 void handleSetMode() {
   if (rejectSpeculative()) return;
   lastAction = "Mode follows the target now - pick a button.";
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+// A press from the dashboard, for a unit whose trigger line cannot deliver one.
+//
+// All this does is raise the flag. Every decision - armed or not, fix good
+// enough, same plant, start a polygon or end a line - is made by the trigger
+// block in the loop, which is the point: there is one capture path and this
+// joins it rather than copying it.
+//
+// Behind rejectSpeculative() for the same reason /setTarget is: a browser
+// prefetching this link would log a weed nobody treated.
+void handleLogPoint() {
+  if (rejectSpeculative()) return;
+  webTriggerPending = true;
+  // q=1 means the page asked by fetch() and will update itself on the next
+  // refresh, so do not make it rebuild the whole dashboard for one tap.
+  if (server.hasArg("q")) { server.send(204); return; }
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+// Switching survey is a deliberate act, so it clears what the slots were set
+// to rather than leaving a pest activity sitting under a weed heading. The
+// operator goes to Field Setup and picks four activities for the new survey.
+void handleSetSurvey() {
+  if (rejectSpeculative()) return;
+  if (polygonActive) {
+    lastAction = "Finish the shape you are recording before changing survey";
+    server.sendHeader("Location", "/");
+    server.send(303);
+    return;
+  }
+  if (server.hasArg("s")) {
+    String want = server.arg("s"); want.trim();
+    String name = "";
+    bool ok = (want == "weed");
+    for (int i = 0; i < nSurveys && !ok; i++) {
+      if (listSurveys[i].id == want) { ok = true; name = listSurveys[i].name; }
+    }
+    if (ok && want != surveyMode) {
+      surveyMode = want;
+      surveyName = name;
+      // ONLY the activity fields. slotWeed and slotControl are the weed
+      // config and are none of this handler's business - see slotTitle().
+      for (int i = 0; i < NUM_SLOTS; i++) {
+        slotActivityId[i]      = "";
+        slotActivityShape[i]   = "";
+        slotActivitySpecies[i] = "";
+        slotActivityName[i]    = "";
+        slotActivitySub[i]     = "";
+      }
+      sanitiseConfig();
+      // The header reads these, so re-derive them for the mode we just
+      // entered instead of leaving the old mode's labels on screen.
+      currentWeed        = slotTitle(currentSlot);
+      currentControlType = slotSub(currentSlot);
+      applySlotTuning();
+      saveConfigToSD();
+      lastAction = inSurveyMode() ? ("Survey: " + surveyName + " - set the targets in Field Setup")
+                                  : "Survey: Weed control";
+      Serial.println("Survey mode -> " + surveyMode);
+    }
+  }
   server.sendHeader("Location", "/");
   server.send(303);
 }
@@ -2652,8 +3654,8 @@ void handleSetTarget() {
       if (polygonActive) closePolygon("target changed", true);
       endContinuousRun("target changed");
       currentSlot        = s;
-      currentWeed        = slotWeed[s];
-      currentControlType = slotControl[s];
+      currentWeed        = slotTitle(s);
+      currentControlType = slotSub(s);
       applySlotTuning();
       lastAction = "Target: " + currentWeed + " (" + currentControlType + ") - " + loggingMode;
     }
@@ -2683,6 +3685,63 @@ void handleSetTarget() {
 // The middle case is the normal field one, because the unit joins the PHONE'S
 // hotspot: the phone is then both the access point and the route to the
 // internet, so tiles and unit data arrive over the same connection.
+// Everything on the card that has not been acknowledged yet, for the map.
+//
+// The map had exactly two sources and on an EcoSync unit both are empty: a RAM
+// trail buffer that clears on reboot, and an ArcGIS layer query that now points
+// at a layer receiving nothing. This is the third - the card itself - which is
+// the only one that survives a reboot and needs no network.
+//
+// Streamed in chunks. 900 points is about 36 KB and this device has ~100 KB of
+// free heap during a sync; building that as one String is the mistake the
+// upload path already made once.
+void handleUnsynced() {
+  if (rejectSpeculative()) return;
+
+  // In esri mode the pending file IS the unsynced set, because that path
+  // rewrites it on success. In ecosync mode everything past the offset is.
+  long startAt = (syncEcosyncOn() && !syncEsriOn()) ? posPts : 0;
+
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", "");
+  server.sendContent("{\"u\":\"");
+
+  int total = 0, shown = 0;
+  if (sdReady && SD.exists(PENDING_PTS)) {
+    File f = SD.open(PENDING_PTS, FILE_READ);
+    if (f) {
+      if (startAt > 0 && startAt <= (long)f.size()) f.seek(startAt);
+      String chunk;
+      chunk.reserve(1024);
+      while (f.available()) {
+        String row = f.readStringUntil('\n');
+        row.trim();
+        if (!row.length()) continue;
+        total++;
+        // A cap, not a limit on what is stored. Several hundred markers is
+        // already more than a phone draws comfortably, and the count below
+        // tells the operator the rest are still there.
+        if (shown >= UNSYNCED_MAP_MAX) continue;
+        String lat = csvField(row, 1, ',');
+        String lon = csvField(row, 2, ',');
+        if (!lat.length() || !lon.length()) continue;
+        String weed = csvField(row, 0, ',');
+        weed.replace(";", " ");        // the record separator
+        weed.replace("\"", "");        // would break the JSON string
+        chunk += lon + "," + lat + "," + weed + ";";
+        shown++;
+        if (chunk.length() > 800) { server.sendContent(chunk); chunk = ""; }
+      }
+      if (chunk.length()) server.sendContent(chunk);
+      f.close();
+    }
+  }
+  server.sendContent("\",\"total\":" + String(total) +
+                     ",\"shown\":" + String(shown) + "}");
+  server.sendContent("");      // terminates the chunked response
+}
+
 void handleLineData() {
   String j = "{\"rec\":";
   j += (polygonActive && shapeIsLine) ? "1" : "0";
@@ -2710,6 +3769,409 @@ void handleLineData() {
   server.send(200, "application/json", j);
 }
 
+// ------------------------------------------------------------------
+// STATIC FILES FROM THE SD CARD - /web/ AND NOWHERE ELSE
+//
+// config.txt sits on the same card and holds the live Wi-Fi password and the
+// ArcGIS token. There is no second line of defence behind this function: if it
+// can be talked into opening a path outside /web/, both are readable by anyone
+// who can reach the unit. The prefix test and the ".." test ARE the security
+// boundary, not tidiness, and both run before the filesystem is touched.
+//
+// Nothing sensitive may be placed under /web/, for the same reason.
+//
+// Streamed rather than built into a String. Every other response in this
+// firmware is assembled in heap and handed to server.send(), which is right for
+// a few KB and fatal for a 300 KB basemap - this device has already lost a day
+// to static RAM pressure breaking TLS.
+// ------------------------------------------------------------------
+static String staticContentType(const String &path) {
+  if (path.endsWith(".html")) return "text/html";
+  if (path.endsWith(".css"))  return "text/css";
+  // text/javascript, NOT application/javascript. The latter is obsolete under
+  // the current spec, and Safari enforces strict MIME checking on <script>: a
+  // type it will not accept is fetched in full and then silently discarded,
+  // WITHOUT firing onerror. The symptom is a complete, correct file arriving
+  // and L still being undefined, with nothing anywhere saying why.
+  if (path.endsWith(".js"))   return "text/javascript";
+  if (path.endsWith(".geojson") || path.endsWith(".json")) return "application/json";
+  if (path.endsWith(".png"))  return "image/png";
+  if (path.endsWith(".svg"))  return "image/svg+xml";
+  return "application/octet-stream";
+}
+
+// Never let a browser remember a failure from here. A cached 404 outlives the
+// fix: the card gets its /web/ folder, the unit serves the file perfectly, and
+// the phone carries on reporting "not found" from memory.
+static void staticNoStore() {
+  server.sendHeader("Cache-Control", "no-store");
+}
+
+void handleStatic() {
+  String path = server.uri();
+
+  // Prefix first, then a WHITELIST of the characters allowed after it.
+  //
+  // Blacklisting ".." would have been the obvious way to write this, and it
+  // would depend on this library URL-decoding the path BEFORE server.uri()
+  // hands it over. If it decoded afterwards, "%2e%2e" would sail past the test
+  // and walk straight out of /web/ into config.txt - which holds the Wi-Fi
+  // password and the ArcGIS token. Allowing only known-safe characters removes
+  // the question entirely: a percent sign is not on the list, so an encoded dot
+  // is refused whatever order the library does its work in.
+  if (!path.startsWith("/web/")) {
+    staticNoStore();
+    server.send(404, "text/plain", "Not found");
+    return;
+  }
+  for (unsigned int i = 5; i < path.length(); i++) {   // 5 = just past "/web/"
+    char c = path.charAt(i);
+    bool allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   (c >= '0' && c <= '9') ||
+                   c == '.' || c == '-' || c == '_' || c == '/';
+    // A dot straight after a separator is ".", ".." or a hidden file. None of
+    // those name anything this unit has any business handing out.
+    if (!allowed || (c == '.' && path.charAt(i - 1) == '/')) {
+      staticNoStore();
+      server.send(400, "text/plain", "Bad path");
+      return;
+    }
+  }
+  if (!sdReady) {
+    staticNoStore();
+    server.send(503, "text/plain", "No SD card");
+    return;
+  }
+
+  // A pre-compressed file is stored as <name>.gz and served under its real name
+  // with Content-Encoding. Leaflet is ~145 KB raw and ~45 KB gzipped, which over
+  // the access point is the difference between a wait and no wait.
+  // No useGz flag here any more. streamFile() sets Content-Encoding itself from
+  // the .gz filename - setting it by hand produced a duplicate "gzip, gzip"
+  // header, and once that was removed the flag was only feeding a warning.
+  String type = staticContentType(path);
+  String file = path;
+
+  // PNG is already compressed, so a tile is never stored as .gz - skip the
+  // probe for them. Every SD.exists() is a directory traversal on FAT, and at a
+  // dozen tiles a screen those cost more than the three kilobytes they fetch.
+  if (!path.endsWith(".png")) {
+    String gzPath = path + ".gz";
+    if (SD.exists(gzPath.c_str())) { file = gzPath; }
+  }
+
+  // No existence check before opening either. A failed open IS the answer, and
+  // it costs one lookup rather than two. Three traversals per tile became one.
+  File f = SD.open(file.c_str(), FILE_READ);
+  if (!f) {
+    staticNoStore();
+    server.send(404, "text/plain", "Not found");
+    return;
+  }
+  if (f.isDirectory()) {
+    f.close();
+    staticNoStore();
+    server.send(404, "text/plain", "Not found");
+    return;
+  }
+
+  // Ten minutes, not a day.
+  //
+  // A day was the obvious choice - these files change only when the card is
+  // rewritten, so why re-fetch them? Because the cache remembers FAILURE just
+  // as happily as success. A unit whose card had no /web/ folder yet served a
+  // 404 for leaflet.js, the phone kept that answer, and the map stayed broken
+  // for a day after the card was fixed. Ten minutes is long enough that a
+  // day's work never re-downloads Leaflet, and short enough that a wrong state
+  // clears itself instead of needing someone who knows to fetch the URL by
+  // hand.
+  // Tiles are the exception: a tile is a picture of one place at one zoom and
+  // it never changes. If the map changes you rebuild the set and copy a new
+  // card. A year means ground you have already looked at costs nothing to
+  // revisit, which is most of what panning around a work area actually is.
+  //
+  // Everything else keeps the ten minutes, because leaflet.js and the basemap
+  // DO get replaced, and a stale one of those is how an evening went missing.
+  if (path.startsWith("/web/tiles/"))
+    server.sendHeader("Cache-Control", "max-age=31536000, immutable");
+  else
+    server.sendHeader("Cache-Control", "max-age=600");
+
+  // Content-Encoding is NOT set here. streamFile() adds it itself when the
+  // file's name ends in .gz, and setting it as well sent the header twice -
+  // which HTTP reads as "gzip, gzip", meaning compressed twice. The browser's
+  // address bar tolerated that; fetch() did not, and handed the still-
+  // compressed bytes to JSON.parse, which is the "unrecognized token" that
+  // cost an evening. One owner for the header, and it is the library.
+  server.streamFile(f, type);
+  f.close();
+}
+
+// ------------------------------------------------------------------
+// CARD FILES OVER WI-FI - /web/ only, password protected
+//
+// This exists because the only other way to get a file onto the card is to open
+// the enclosure and work a microSD connector. Unit 002 lost its wiring doing
+// exactly that: a hardware repair caused by a software gap.
+//
+// Everything here WRITES, which makes it a real attack surface rather than a
+// convenience. Anyone who can upload here can replace leaflet.js with their own
+// JavaScript, which then runs in the operator's browser on every map open. So
+// it sits behind the same password as Advanced Settings, and the filename -
+// which comes from the client and is entirely under their control - is rebuilt
+// from scratch rather than inspected and trusted.
+// ------------------------------------------------------------------
+// Forward declaration, because pageHead is static and lives further down with
+// the other page helpers. Arduino auto-generates prototypes for ordinary
+// functions but NOT for static ones, so a static function used above its
+// definition will not compile - the same trap that GeomKind fell into.
+static String pageHead(const char *title);
+
+static File   uploadFile;
+static String uploadTmp;
+static String uploadDest;
+static bool   uploadGood = false;
+
+// Rebuild a safe name from a client-supplied one. Not a validation - a
+// reconstruction. Any directory part is discarded, every character outside the
+// whitelist is dropped rather than rejected, and leading dots are stripped so
+// nothing can name itself ".." or a hidden file. Returns "" if nothing usable
+// survives, which the caller treats as "do not write anything".
+static String safeUploadName(String name) {
+  int slash = name.lastIndexOf('/');
+  int back  = name.lastIndexOf('\\');
+  int cut   = (back > slash) ? back : slash;
+  if (cut >= 0) name = name.substring(cut + 1);
+
+  String out;
+  for (unsigned int i = 0; i < name.length(); i++) {
+    char c = name.charAt(i);
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') out += c;
+  }
+  while (out.startsWith(".")) out = out.substring(1);
+  if (out.length() == 0 || out.length() > 48) return "";
+  return out;
+}
+
+void handleUploadData() {
+  HTTPUpload &up = server.upload();
+
+  if (up.status == UPLOAD_FILE_START) {
+    uploadGood = false;
+    uploadTmp  = "";
+    uploadDest = "";
+
+    // Checked HERE, not only in the handler that runs when the POST completes.
+    // The upload handler receives the body first: by the time that handler
+    // could reject the request, the bytes would already be on the card. This
+    // only refuses to open the file - the 401 itself is sent from there, which
+    // is the right place for it.
+    if (adminPass.length() > 0 &&
+        !server.authenticate(adminUser.c_str(), adminPass.c_str())) return;
+    if (!sdReady) return;
+
+    String name = safeUploadName(up.filename);
+    if (name.length() == 0) return;
+
+    if (!SD.exists("/web")) SD.mkdir("/web");
+    uploadDest = "/web/" + name;
+    uploadTmp  = uploadDest + ".part";
+    if (SD.exists(uploadTmp.c_str())) SD.remove(uploadTmp.c_str());
+    uploadFile = SD.open(uploadTmp.c_str(), FILE_WRITE);
+    uploadGood = (bool)uploadFile;
+  }
+  else if (up.status == UPLOAD_FILE_WRITE) {
+    if (uploadGood && uploadFile) {
+      if (uploadFile.write(up.buf, up.currentSize) != up.currentSize) uploadGood = false;
+    }
+  }
+  else if (up.status == UPLOAD_FILE_END) {
+    if (uploadFile) uploadFile.close();
+    if (uploadGood && uploadDest.length()) {
+      // Written to .part and renamed only now that every byte is down. A Wi-Fi
+      // drop half way through leaves the PREVIOUS file intact rather than a
+      // truncated one that looks fine until something tries to parse it - the
+      // same reason config.txt is written through config.tmp.
+      if (SD.exists(uploadDest.c_str())) SD.remove(uploadDest.c_str());
+      if (!SD.rename(uploadTmp.c_str(), uploadDest.c_str())) uploadGood = false;
+    } else if (uploadTmp.length()) {
+      SD.remove(uploadTmp.c_str());
+    }
+  }
+  else if (up.status == UPLOAD_FILE_ABORTED) {
+    if (uploadFile) uploadFile.close();
+    if (uploadTmp.length()) SD.remove(uploadTmp.c_str());
+    uploadGood = false;
+  }
+}
+
+void handleFiles() {
+  if (!requireAuth()) return;
+
+  String html = pageHead("Card Files");
+  html += "<div style='font-size:0.72em;color:#bdc3c7;margin:-6px 8% 14px 8%;'>"
+          "The /web/ folder on the SD card. This is how leaflet.js and a basemap "
+          "get onto a unit without opening it.</div>";
+
+  if (adminPass.length() == 0) {
+    html += "<div style='background:#c0392b;color:white;padding:10px;margin:0 6% 14px 6%;"
+            "border-radius:6px;font-size:0.75em;'><b>No password is set.</b> Anyone on this "
+            "network can upload files that run in your browser. Set a Device Login password "
+            "under Advanced Settings.</div>";
+  }
+
+  if (!sdReady) {
+    html += "<p style='color:#e74c3c;'>No SD card.</p>"
+            "<br><a href='/config' style='color:#bdc3c7;'>Return to Field Setup</a></body></html>";
+    server.send(200, "text/html", html);
+    return;
+  }
+
+  html += "<form method='POST' action='/upload' enctype='multipart/form-data'>";
+  html += "<input type='file' name='f' style='width:78%;margin-bottom:12px;'><br>";
+  html += "<input type='submit' value='UPLOAD TO /web/' style='background-color:#27ae60;"
+          "color:white;padding:14px 26px;font-size:1em;border:none;border-radius:8px;'>";
+  html += "</form>";
+
+  html += "<h3>ON THE CARD</h3>";
+  File dir = SD.open("/web");
+  if (!dir || !dir.isDirectory()) {
+    html += "<p style='font-size:0.85em;'>No /web folder yet. Upload a file and it is created.</p>";
+  } else {
+    int n = 0;
+    File e = dir.openNextFile();
+    while (e) {
+      if (!e.isDirectory()) {
+        // Some core versions return the full path here and some just the name.
+        String nm = e.name();
+        int s = nm.lastIndexOf('/');
+        if (s >= 0) nm = nm.substring(s + 1);
+        html += "<div style='display:flex;justify-content:space-between;align-items:center;"
+                "width:84%;margin:0 auto 7px auto;font-size:0.85em;'>";
+        html += "<span>" + htmlEscape(nm) + "</span>";
+        html += "<span style='color:#95a5a6;'>" + String((e.size() + 1023) / 1024) + " KB"
+                " &nbsp; <a href='/delete?f=" + htmlEscape(nm) +
+                "' style='color:#e67e22;'>delete</a></span></div>";
+        n++;
+      }
+      e.close();
+      e = dir.openNextFile();
+    }
+    if (n == 0) html += "<p style='font-size:0.85em;'>Empty.</p>";
+  }
+  if (dir) dir.close();
+
+  html += "<br><br><a href='/events' style='color:#3498db;text-decoration:none;'>Event log</a>";
+  html += "<br><br><a href='/config' style='color:#bdc3c7;text-decoration:none;'>Return to Field Setup</a>";
+  html += "</body></html>";
+  server.send(200, "text/html", html);
+}
+
+// ---------------------------------------------------------------------------
+// /events - read the event log back on the phone
+// ---------------------------------------------------------------------------
+// NOT behind the Advanced password, deliberately. This is the page you ask an
+// operator to read to you over the phone when their unit is misbehaving, and a
+// password they have not been given is precisely the wrong obstacle at that
+// moment. It exposes nothing worth protecting: durations, counters, HTTP codes
+// and free heap. Nothing written to this log may ever include the unit key,
+// the EcoSync URL or a Wi-Fi password - see logEvent's callers.
+//
+// Streamed in chunks rather than built as one String. The log is capped at
+// 64 KB and the runtime heap is about 100 KB; assembling the page in memory
+// would be the one diagnostic that crashes the unit it is diagnosing.
+const size_t EVENTS_TAIL_BYTES = 12288;   // the last ~12 KB is the last ~200 lines
+
+void handleEvents() {
+  if (!sdReady) {
+    staticNoStore();
+    server.send(503, "text/plain", "No SD card");
+    return;
+  }
+
+  bool wantPrev = server.hasArg("prev");
+  const char *path = wantPrev ? EVENTS_PREV_PATH : EVENTS_PATH;
+
+  staticNoStore();
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/html", "");
+
+  String head = pageHead("Event Log");
+  head += "<div style='font-size:0.72em;color:#bdc3c7;margin:-6px 6% 10px 6%;'>"
+          "<code>epoch,uptime_ms,boot,event,detail,heap</code><br>"
+          "Oldest first - the newest line is at the bottom. Epoch is 0 until the "
+          "GNSS has a fix; uptime always orders them.</div>";
+  server.sendContent(head);
+
+  File f = SD.open(path, FILE_READ);
+  if (!f) {
+    server.sendContent("<p style='font-size:0.85em;'>Nothing logged yet.</p>"
+                       "<br><a href='/files' style='color:#bdc3c7;'>Return to Card Files</a>"
+                       "</body></html>");
+    server.sendContent("");
+    return;
+  }
+
+  size_t total = f.size();
+  bool trimmed = false;
+  if (total > EVENTS_TAIL_BYTES) {
+    f.seek(total - EVENTS_TAIL_BYTES);
+    f.readStringUntil('\n');      // drop the partial line the seek landed in
+    trimmed = true;
+  }
+
+  server.sendContent("<div style='font-size:0.68em;color:#7f8c8d;margin:0 6% 6px 6%;'>" +
+                     String(total / 1024) + " KB on the card" +
+                     (trimmed ? ", showing the tail" : "") + "</div>");
+  server.sendContent("<pre style='font-size:0.68em;line-height:1.45;color:#ecf0f1;"
+                     "text-align:left;margin:0 6%;white-space:pre-wrap;"
+                     "word-break:break-word;'>");
+
+  // ~800 bytes a chunk, the same size the unsynced layer settled on: small
+  // enough that a chunk is never a large allocation, large enough that a
+  // 12 KB tail is fifteen sends rather than two hundred.
+  String chunk;
+  chunk.reserve(1024);
+  while (f.available()) {
+    String row = f.readStringUntil('\n');
+    row.trim();
+    if (!row.length()) continue;
+    chunk += htmlEscape(row);
+    chunk += "\n";
+    if (chunk.length() > 800) { server.sendContent(chunk); chunk = ""; }
+  }
+  if (chunk.length()) server.sendContent(chunk);
+  f.close();
+
+  server.sendContent("</pre>");
+  String tail = "<div style='margin:14px 6%;font-size:0.8em;'>";
+  if (wantPrev) {
+    tail += "<a href='/events' style='color:#3498db;'>Current log</a>";
+  } else if (SD.exists(EVENTS_PREV_PATH)) {
+    tail += "<a href='/events?prev=1' style='color:#3498db;'>Previous log</a>";
+  }
+  tail += "<br><br><a href='/files' style='color:#bdc3c7;text-decoration:none;'>"
+          "Return to Card Files</a></div></body></html>";
+  server.sendContent(tail);
+  server.sendContent("");
+}
+
+void handleUploadDone() {
+  if (!requireAuth()) return;
+  server.sendHeader("Location", uploadGood ? "/files" : "/files?failed=1");
+  server.send(303);
+}
+
+void handleDeleteFile() {
+  if (!requireAuth()) return;
+  if (rejectSpeculative()) return;
+  String name = safeUploadName(server.arg("f"));
+  if (name.length() && sdReady) SD.remove(("/web/" + name).c_str());
+  server.sendHeader("Location", "/files");
+  server.send(303);
+}
+
 void handleMap() {
   // The points layer's query endpoint, derived from the upload URL the unit
   // already holds. NO TOKEN is put in this page: it would end up in the phone's
@@ -2721,21 +4183,76 @@ void handleMap() {
   String h = "<!doctype html><html><head><meta charset='utf-8'>"
              "<meta name='viewport' content='width=device-width,initial-scale=1'>"
              "<title>EcoSync map</title>"
-             "<link rel='stylesheet' href='https://unpkg.com/leaflet@1.9.4/dist/leaflet.css'>"
+             // leaflet.css is deliberately NOT linked here. See the script tag
+             // at the end of the body: it is attached only once leaflet.js is
+             // down, because this server answers one connection at a time.
              "<style>html,body{margin:0;background:#1b1b1b;color:#eee;"
              "font-family:system-ui,sans-serif}#m,#f{height:70vh;width:100%;background:#111;display:block}"
              "#f{display:none}#s{padding:10px 14px;font-size:0.95em}"
              "a.b{display:inline-block;background:#2980b9;color:#fff;padding:12px 18px;"
-             "margin:8px 14px;border-radius:8px;text-decoration:none;font-weight:bold}</style>"
+             "margin:8px 14px;border-radius:8px;text-decoration:none;font-weight:bold}"
+             // Town labels. The background and border clears are not optional:
+             // Leaflet's .leaflet-div-icon paints a white box with a grey border
+             // by default, which would put a sticker behind every name. The
+             // triple text-shadow is a cheap outline so names stay readable on
+             // black AND on satellite imagery.
+             ".twn{background:none;border:0;white-space:nowrap;"
+             "font:600 11px/1 system-ui,sans-serif;color:#eef3f6;"
+             "text-shadow:0 0 3px #000,0 0 3px #000,0 0 4px #000;"
+             "margin:-6px 0 0 7px}</style>"
              "</head><body><div id='m'></div><svg id='f' viewBox='0 0 1000 700'></svg>"
-             "<div id='s'>Loading&hellip;</div><div id='lg' style='padding:4px 14px 2px 14px;font-size:0.85em'></div><a class='b' href='/'>&larr; Dashboard</a>"
-             "<script src='https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'></script><script>";
+             "<div id='s'>Loading&hellip;</div><div id='lg' style='padding:4px 14px 2px 14px;font-size:0.85em'></div>"
+             "<div id='bm' style='padding:2px 14px 4px 14px;font-size:0.78em;opacity:0.85'></div>"
+             "<a class='b' href='/'>&larr; Dashboard</a>"
+             // Leaflet comes off the SD card and from nowhere else. That is what
+             // makes the map work with no internet: offline we get no tiles,
+             // rather than no mapping library.
+             //
+             // There WAS a CDN fallback here for a card without /web/ yet. It
+             // was removed because document.write of a script tag blocks the
+             // HTML parser until that script loads or times out - so offline,
+             // where the CDN can never answer, a unit whose card was not set up
+             // did not fall back to the SVG, it HUNG. The page sat on
+             // "Loading..." and the data loop never ran. A missing leaflet.js
+             // must fail instantly and visibly, not slowly and silently, and
+             // /files now exists so a card can be fixed without opening the box.
+             // onerror distinguishes "the request failed" from "the file
+             // arrived but did not define L". Without it both look identical
+             // from the page, which is how an evening went on guesses.
+             // ONE REQUEST AT A TIME. This is the whole reason the offline map
+             // would not load.
+             //
+             // The ESP32 web server serves a single connection at a time, and
+             // the browser does the opposite: it sees a stylesheet in the head
+             // and a script in the body and fetches both at once. One gets
+             // served; the other queues behind a 142 KB transfer running at
+             // around 15 KB/s and the browser eventually gives up on it. With a
+             // warm cache the clash disappears, which is why this looked fine
+             // in a normal tab and failed in a private one - and why it failed
+             // offline, where the CDN could not quietly cover for it.
+             //
+             // So the script is fetched alone, and the stylesheet is attached
+             // from JavaScript afterwards. A moment of unstyled map is nothing
+             // against a map that does not arrive.
+             // window.onerror BEFORE the script tag, because the tag's own
+             // onerror only fires when the FETCH fails. A script that downloads
+             // perfectly and then throws while running reports nothing at all:
+             // no error, full file, correct type, and the global never appears.
+             // That is indistinguishable from every other failure unless the
+             // exception itself is caught, which is why this is here.
+             "<script>window.__lfMsg='';window.onerror=function(m,s,l,c){"
+             "if(!window.__lfMsg)window.__lfMsg=m+'  @'+(s||'?')+':'+l+':'+c;return false;};</script>"
+             "<script src='/web/leaflet.js' onerror='window.__lfErr=1'></script>"
+             "<script>(function(){var l=document.createElement('link');"
+             "l.rel='stylesheet';l.href='/web/leaflet.css';"
+             "document.head.appendChild(l);})();</script>"
+             "<script>";
 
   h += "var Q=\"" + q + "\";";
   h += "var SLOTS=[";
   for (int i = 0; i < NUM_SLOTS; i++) {
     if (i) h += ",";
-    h += "\"" + jsEscape(slotWeed[i]) + "\"";
+    h += "\"" + jsEscape(slotTitle(i)) + "\"";
   }
   h += "];";
 
@@ -2756,8 +4273,10 @@ function pvs(c){var o=[],a=c.split(';');for(var i=0;i<a.length;i++){
 var SC=['#e74c3c','#f39c12','#9b59b6','#e84393','#2ecc71','#00cec9'];
 function sc(i){return SC[i%SC.length];}
 
-// Esri imagery. If Leaflet or the tiles cannot be reached we never get here and
-// the SVG takes over instead.
+// Esri imagery, which needs the internet. Leaflet itself does NOT any more - it
+// comes off the card - so offline this still builds a working map and simply
+// draws no tiles behind it. The SVG only takes over if Leaflet is missing
+// entirely, which now means a card that has never been given /web/.
 function initMap(){
  if(typeof L==='undefined')return false;
  try{
@@ -2766,15 +4285,392 @@ function initMap(){
   // imagery runs out at about z18 over rural Australia, and without this
   // Leaflet asks for tiles that do not exist and draws nothing. With it, the
   // last real tile is stretched instead - blurrier, but still a picture.
+  // zIndex on every tile layer, set explicitly - see the stack note below.
   L.tileLayer('https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-   {maxZoom:21,maxNativeZoom:18,attribution:'Esri'}).addTo(map);
+   {maxZoom:21,maxNativeZoom:18,zIndex:2,attribution:'Esri'}).addTo(map);
+  // Locally rendered tiles off the SD card, if any have been put there.
+  //
+  // THE STACK IS SET BY zIndex, NOT BY THE ORDER OF THESE LINES.
+  //
+  // Leaflet stacks tile layers in the order they are ADDED, and this one is
+  // added inside a fetch callback - so it lands after every layer below,
+  // however early it appears in the file. It sat on top of the imagery for
+  // exactly that reason: the code reads as if it were underneath, and an
+  // earlier comment here claimed it was.
+  //
+  // Wanted, bottom to top: card tiles (1), Esri imagery (2), Esri roads (3),
+  // Esri place names (4). Online the imagery covers the card; offline Esri's
+  // requests fail and leave nothing, so the card shows through. No
+  // connectivity detection needed - the stack does it, once it is the stack
+  // we asked for rather than the one timing handed us.
+  //
+  // Gated on a manifest rather than just pointing a layer at the card. Without
+  // that, a unit with no tiles fires a dozen 404s at this server on every pan,
+  // and this server answers one request at a time.
+  fetch('/web/tiles/tiles.json').then(function(r){
+   if(!r.ok)throw 0; return r.json();
+  }).then(function(t){
+   var native=t.maxzoom||16;
+
+   // Only ask the card for tiles that can exist.
+   //
+   // The pyramid is always a rectangle, so off its edge EVERY tile is a 404 -
+   // and this server answers one request at a time. Panning off the covered
+   // region without this is a slow pan that renders nothing. With it Leaflet
+   // never sends the requests at all.
+   //
+   // Leaflet runs the option through latLngBounds(), which accepts the nested
+   // array form, so tiles.json stores [[south,west],[north,east]] and it drops
+   // straight in. bounds:null is the documented default and means no limit, so
+   // a manifest without the field behaves exactly as before.
+   //
+   // Validated rather than trusted, because a malformed bounds does not fail
+   // once and stop - it throws inside Leaflet's _isValidTile for every tile on
+   // every pan, which presents as the map breaking rather than as a bad file.
+   var bnds=null,b=t.bounds,bok=false;
+   if(b&&b.length===2&&b[0]&&b[0].length===2&&b[1]&&b[1].length===2){
+    bok=true;
+    for(var bi=0;bi<2;bi++)for(var bj=0;bj<2;bj++){
+     var bv=b[bi][bj];
+     if(typeof bv!=='number'||!isFinite(bv))bok=false;
+    }
+    if(bok)bnds=b;
+   }
+
+   L.tileLayer('/web/tiles/{z}/{x}/{y}.png',{
+    zIndex:1,
+    bounds:bnds,
+    minZoom:t.minzoom||12,
+    // Stretch the deepest real zoom by two levels, then stop drawing entirely.
+    // Stretching further is worse than nothing: a z13 tile blown up to z21 is
+    // 8x magnification of a 4 km picture, and it would sit as mush underneath
+    // the vector roads, which stay sharp at any zoom. Better to let the roads
+    // have the screen once the raster has nothing useful left to say.
+    maxZoom:t.showto||(native+2),
+    maxNativeZoom:native,
+    attribution:t.attribution||'&copy; OpenStreetMap contributors',
+    // Both of these exist because of the single-connection server. updateWhenIdle
+    // stops Leaflet firing requests continuously through a drag, and keepBuffer 1
+    // (default 2) cuts how much off-screen it fetches speculatively.
+    updateWhenIdle:true, keepBuffer:1,
+    errorTileUrl:''
+   }).addTo(map);
+   haveTiles=true; tileTop=t.showto||(native+2);
+   applyLayerRule();
+   // The clipped/unclipped word is here on purpose: it is the only way to tell
+   // from the field whether the manifest's bounds survived validation.
+   bmSay('local tiles: '+(t.name||'on')+', z'+(t.minzoom||12)+'-'+(t.maxzoom||16)
+         +(bnds?', clipped - tap to go there':', unclipped'));
+
+   // Open over the coverage this unit is actually carrying.
+   //
+   // The startup view was hard coded to the Riverland because that is where
+   // the first tile set was, so an EP unit opened 400 km east of its own
+   // tiles, at a zoom below the layer minimum - nothing to see, and no way to
+   // tell that from a card that had failed to copy. The manifest knows where
+   // its tiles are, so use it.
+   //
+   // got is the existing first-view flag, set by the first fix or the first
+   // points fit. Respected but deliberately NOT set here: framing the tiles is
+   // only a starting position, and the moment a real fix arrives the operator
+   // still wins.
+   if(bnds&&!got)map.fitBounds(bnds,{padding:[10,10]});
+
+   // And a way back. Once the map has followed a fix, or the operator has
+   // wandered, the tiles can be off screen with no clue which way to drag.
+   if(bnds){
+    var be=document.getElementById('bm');
+    if(be){
+     be.style.cursor='pointer';
+     be.style.textDecoration='underline';
+     be.onclick=function(){map.fitBounds(bnds,{padding:[10,10]});};
+    }
+   }
+  }).catch(function(){});
+
+  // Transparent reference overlays - roads, then place names - which is what
+  // "hybrid" means on other mapping apps. Both are tile services and need the
+  // internet exactly as much as the imagery does: they make the ONLINE map more
+  // useful and do nothing at all for the offline one.
+  L.tileLayer('https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',
+   {maxZoom:21,maxNativeZoom:18,zIndex:3,opacity:0.9}).addTo(map);
+  L.tileLayer('https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+   {maxZoom:21,maxNativeZoom:18,zIndex:4,opacity:0.9}).addTo(map);
+  // A scale bar. Obvious on imagery, essential without it: offline there is no
+  // other cue for how big anything on the screen is.
+  L.control.scale({metric:true,imperial:false,maxWidth:140}).addTo(map);
+
+  // "Centre on the unit". The map centres on your position once at startup and
+  // then leaves you alone, which is right while you are working - but it means
+  // panning away to look at something has no way back short of reloading.
+  // The unit already knows where it is; this just uses it.
+  var Locate=L.Control.extend({
+   options:{position:'topleft'},
+   onAdd:function(m){
+    var c=L.DomUtil.create('div','leaflet-bar leaflet-control');
+    var b=L.DomUtil.create('a','',c);
+    b.href='#';
+    b.title='Centre on the unit';
+    b.innerHTML='&#9678;';
+    b.style.fontSize='18px';
+    b.style.fontWeight='bold';
+    L.DomEvent.disableClickPropagation(c);
+    L.DomEvent.on(b,'click',function(e){
+     L.DomEvent.preventDefault(e);
+     // No fix yet means no position to go to. Say so rather than appearing
+     // to ignore the tap.
+     if(!me){bmSay('No fix yet - nothing to centre on.');return;}
+     m.setView(me.getLatLng(),Math.max(m.getZoom(),17));
+    });
+    return c;
+   }
+  });
+  map.addControl(new Locate());
+
+  // The typeof guard is not defensive padding - without it the map is black.
+  //
+  // applyLayerRule is a var assigned further down this script, so it is still
+  // undefined while initMap runs. A wrapper defers the LOOKUP, which is why it
+  // is written this way, but setView on the next line fires zoomend
+  // SYNCHRONOUSLY. The handler therefore runs before that assignment is
+  // reached, calls undefined, and the TypeError propagates straight out of
+  // setView into the catch below - initMap returns false, the map never
+  // finishes building, and the page reports Leaflet missing when Leaflet was
+  // never the problem. The tile loader still printed its message, because its
+  // fetch had already started, which made the fault look like anything but
+  // this.
+  //
+  // Guarding beats moving the assignment above initMap: anything else that
+  // fires an early event gets the same protection, and nothing downstream has
+  // to stay in a particular order to keep working.
+  map.on('zoomend',function(){if(typeof applyLayerRule==='function')applyLayerRule();});
+
+  // Fires the handler above, right now, before the rest of this script runs.
   map.setView([-34.5,139.5],6);
   return true;
- }catch(e){return false;}
+ // Record WHY, do not just report that it failed. This catch returning a bare
+ // false hid the cause of a black map twice: the page could say Leaflet was
+ // missing while Leaflet was plainly working, because the throw happened in
+ // here and nothing kept the message.
+ }catch(e){window.__mapErr=(e&&e.message)?e.message:String(e);return false;}
 }
 var haveMap=initMap();
+// Wrapped in a closure, and it MUST be.
+//
+// loadUnsynced is assigned 200-odd lines below with "var x=function(){}" - the
+// form this file has to use, because the Arduino prototype generator reads
+// "function name()" inside a raw string as C++. var hoists the BINDING but not
+// the value, so at this line loadUnsynced is still undefined, and
+// setTimeout(undefined,600) is not an error in a browser: Chromium runs the
+// rest of the script, reports nothing, and the layer simply never loads.
+// Tested in Chromium - that is exactly what it did. The closure defers the
+// lookup to the moment the timer fires, by which time the script has finished
+// and the function exists.
+if(haveMap)setTimeout(function(){loadUnsynced();},600);
 if(!haveMap){document.getElementById('m').style.display='none';
  document.getElementById('f').style.display='block';}
+
+// The offline basemap - roads, tracks and boundaries, read off the SD card.
+//
+// This is what makes the map worth opening with no signal. Without it an
+// offline map is your own points floating on black with nothing to locate them
+// against; with it you can see which paddock you are standing in.
+//
+// L.canvas(), not Leaflet's default SVG renderer: an LGA runs to around twenty
+// thousand vertices and that many individual SVG paths will stall a phone.
+// interactive:false matters too - Leaflet otherwise wires up event handling per
+// feature, which costs far more than the drawing does.
+//
+// Any failure here is silent and harmless. No basemap on the card is the normal
+// state of a unit nobody has set up yet, and the captured data still draws.
+var BM={
+ road :{color:'#8d9aa5',weight:1.2,opacity:0.85},
+ track:{color:'#a8906a',weight:1.0,opacity:0.80,dashArray:'4,3'},
+ bdy  :{color:'#9ad0e3',weight:1.8,opacity:0.95,dashArray:'8,4',fill:false}
+};
+// Reports what happened, in the page, on the phone. The first version of this
+// swallowed every error so that a missing basemap could never disturb capture -
+// correct in the field and useless the moment it did not work, because a
+// rendering fault and an empty card looked identical from the outside.
+//
+// text() then JSON.parse() rather than json(), so a transfer problem and a
+// parse problem report differently instead of as one vague failure.
+var bmLayer=null,bmLabels=null,bmEnc='?',bmInf=false;
+// Set when a tile manifest loads. tileTop is the zoom past which the tile
+// layer stops drawing anything at all.
+var haveTiles=false,tileTop=15;
+
+// Decides who draws the roads at the current zoom.
+//
+// With tiles on the card the two layers fight between z8 and z15: the tiles
+// are a real map - names, towns, water - and the vector layer draws its own
+// grey road network over them, offset slightly because it is simplified
+// differently. Two road networks on top of each other is just noise.
+//
+// So the vector hides while the tiles are doing the job and takes over at the
+// exact zoom they give up. With NO tiles on the card it draws at every zoom as
+// before, or zooming out would go blank.
+//
+// Called from both async loaders, because either can finish first, and from
+// zoomend. Idempotent on purpose.
+var applyLayerRule=function(){
+ if(!haveMap||!bmLayer)return;
+ var want=(!haveTiles||map.getZoom()>tileTop);
+ if(want){
+  if(!map.hasLayer(bmLayer))bmLayer.addTo(map);
+  if(bmLabels&&!map.hasLayer(bmLabels))bmLabels.addTo(map);
+ }else{
+  if(map.hasLayer(bmLayer))bmLayer.remove();
+  if(bmLabels&&map.hasLayer(bmLabels))bmLabels.remove();
+ }
+};
+
+// These are deliberately function EXPRESSIONS, not declarations.
+//
+// Arduino's prototype generator does not understand C++11 raw strings, so it
+// reads this JavaScript as C++ and tries to emit a prototype for anything
+// shaped like "function name(args){". That fails with 'function' does not name
+// a type, pointing at a line that is not C++ at all. Assigning to a var leaves
+// nothing for it to match.
+//
+// No literal double quote appears anywhere below either: the same generator
+// tracks quotes as it scans, and an odd one in here shifts which of the
+// surrounding functions it believes are code. Only & < > need escaping for
+// element text content - a quote matters inside an attribute, and this goes
+// into textContent via innerHTML, never into one.
+var esc=function(s){return String(s).replace(/[&<>]/g,function(c){
+ return {'&':'&amp;','<':'&lt;','>':'&gt;'}[c];});};
+var bmSay=function(t){
+ var e=document.getElementById('bm');
+ if(!e)return;
+ // Clear any affordance an earlier message attached. The tile line makes this
+ // element tappable; without the reset the next unrelated message inherits the
+ // underline and the click, so a basemap error would silently move the map.
+ e.onclick=null;e.style.cursor='';e.style.textDecoration='';
+ e.textContent=t;
+};
+// Leaflet did not load. Rather than report that and stop, fetch the same file
+// again from the page and say how many bytes actually arrive. The file is on
+// the card at the right size and serves fine to the address bar, so the open
+// question is whether the page gets all of it - a transfer that dies part way
+// leaves a script that cannot run and a browser that says nothing useful.
+var diagnoseLeaflet=function(){
+ var scriptFailed=(typeof window.__lfErr!=='undefined');
+ // A runtime exception beats everything else as an explanation, so if one was
+ // caught, say that and stop - there is no point measuring a file that arrived
+ // intact and then blew up.
+ // A map that failed to build is a different fault from Leaflet not loading,
+ // and it looked identical from here until initMap started keeping the reason.
+ if(window.__mapErr){bmSay('map init failed: '+window.__mapErr);return;}
+ if(window.__lfMsg){bmSay('Leaflet THREW: '+window.__lfMsg);return;}
+ bmSay('Leaflet missing - script tag '+(scriptFailed?'ERRORED':'loaded without error')+
+       ', re-fetching to measure...');
+ fetch('/web/leaflet.js').then(function(r){
+  var ct=r.headers.get('content-type')||'(none)';
+  return r.text().then(function(t){
+   bmSay('Leaflet missing. script tag '+(scriptFailed?'ERRORED':'no error')+
+         ' | type='+ct+' | refetch HTTP '+r.status+', '+t.length+' bytes'+
+         ' | ends: '+JSON.stringify(t.slice(-12)));
+  });
+ }).catch(function(e){
+  bmSay('Leaflet missing. script tag '+(scriptFailed?'ERRORED':'no error')+
+        ' | refetch threw: '+(e&&e.message?e.message:e));
+ });
+};
+
+var loadBasemap=function(){
+ if(!haveMap){diagnoseLeaflet();return;}
+ var t0=Date.now();
+ bmSay('basemap: loading...');
+ fetch('/web/basemap.geojson').then(function(r){
+  // No basemap on the card is the ordinary state of a unit that is not using
+  // one, not a fault. Say nothing at all: an operator should never be shown a
+  // failure message for a feature nobody set up. Anything OTHER than a 404 is
+  // a real problem and still reports.
+  // Return quietly. This used to call bmSay('') and wipe whatever the tile
+  // loader had just put there, which is a different subsystem's message.
+  if(r.status===404){return null;}
+  if(!r.ok)throw new Error('HTTP '+r.status);
+  // Whatever the server claimed, recorded so it can be read in the field. Two
+  // wrong guesses about this header came from reasoning about library internals
+  // instead of looking at what was actually on the wire.
+  bmEnc=r.headers.get('content-encoding')||'(none)';
+  return r.arrayBuffer();
+ }).then(function(buf){
+  if(buf===null)return null;
+  var u8=new Uint8Array(buf);
+  // Sniff the body rather than trust the header. If it still begins 1f 8b it is
+  // a gzip stream the browser did not unpack, which means the server failed to
+  // mark it - so unpack it here. The page then works whatever the server does,
+  // and still reports what it had to do.
+  if(u8.length>2&&u8[0]===0x1f&&u8[1]===0x8b){
+   bmInf=true;
+   if(typeof DecompressionStream==='undefined')
+    throw new Error('gzip body, Content-Encoding '+bmEnc+', browser cannot inflate');
+   return new Response(new Blob([u8]).stream()
+          .pipeThrough(new DecompressionStream('gzip'))).text();
+  }
+  return new TextDecoder().decode(u8);
+ }).then(function(txt){
+  if(txt===null)return;
+  var kb=Math.round(txt.length/1024);
+  var g;
+  // Report what actually arrived when it will not parse. "Unrecognized token"
+  // on its own does not say whether the file is corrupt, truncated, or still
+  // compressed - and the answer was "still compressed". Printable characters
+  // pass through, anything else shows as a hex escape, so a response that is
+  // really a gzip stream announces itself as \x1f\x8b.
+  try{ g=JSON.parse(txt); }
+  catch(e){
+   var head=txt.slice(0,14).split('').map(function(c){
+    var n=c.charCodeAt(0);
+    return (n>=32&&n<127)?c:'\\x'+n.toString(16);
+   }).join('');
+   throw new Error('not JSON ('+kb+' KB, starts: '+head+')');
+  }
+  var n=(g.features||[]).length;
+  bmLayer=L.geoJSON(g,{renderer:L.canvas(),interactive:false,
+   style:function(f){return BM[f.properties&&f.properties.k]||BM.road;},
+   pointToLayer:function(f,ll){
+    // Required. Without it Leaflet falls back to its default marker, whose icon
+    // images are not on the card, so every town would be a broken image.
+    return L.circleMarker(ll,{radius:3,color:'#eef3f6',weight:1,
+     fillColor:'#eef3f6',fillOpacity:1,interactive:false});
+   }});
+
+  // Town names. Only features carrying one, which is a few dozen points rather
+  // than thousands of road segments, so plain DOM markers are affordable here
+  // where they would not be for roads.
+  //
+  // The name is escaped. It comes off the SD card, and a basemap file is data
+  // from outside this firmware - putting it straight into innerHTML would be an
+  // injection route into the operator's browser.
+  // Grouped so the labels hide and show with the roads. The tiles already
+  // print town names, so leaving these on under them would draw Monash twice.
+  bmLabels=L.layerGroup();
+  (g.features||[]).forEach(function(f){
+   var p=f.properties,gm=f.geometry;
+   if(!p||!p.n||!gm||gm.type!=='Point')return;
+   bmLabels.addLayer(L.marker([gm.coordinates[1],gm.coordinates[0]],{
+    icon:L.divIcon({className:'twn',html:esc(p.n),iconSize:[0,0]}),
+    interactive:false,keyboard:false
+   }));
+  });
+  applyLayerRule();
+  var b=bmLayer.getBounds();
+  if(!b||!b.isValid()){bmSay('basemap: '+n+' feature(s), '+kb+' KB, but NO VALID BOUNDS');return;}
+  bmSay('basemap: '+n+' feature(s), '+kb+' KB, '+(Date.now()-t0)+' ms, enc='+bmEnc+
+        (bmInf?' (inflated here)':'')+' · '+
+        b.getSouth().toFixed(3)+','+b.getWest().toFixed(3)+' to '+
+        b.getNorth().toFixed(3)+','+b.getEast().toFixed(3)+'  [tap to zoom to it]');
+  var e=document.getElementById('bm');
+  if(e){e.style.textDecoration='underline';e.style.cursor='pointer';
+        e.onclick=function(){map.fitBounds(b,{padding:[20,20]});};}
+ }).catch(function(err){
+  bmSay('basemap FAILED: '+(err&&err.message?err.message:err));
+ });
+};
+loadBasemap();
 
 // Today's already-synced points, queried straight from the layer by the phone.
 // Local midnight converted to epoch ms sidesteps the UTC trap entirely: the
@@ -2782,6 +4678,41 @@ if(!haveMap){document.getElementById('m').style.display='none';
 // Reloaded on a timer, not once. Two officers on the same block each see the
 // other's treated points as soon as both have synced, which is the whole value
 // of showing the layer rather than just this unit's own session.
+// Records on the card that have not been acknowledged yet.
+//
+// Fetched ONCE when the map opens, not on every tick: it reads the whole
+// pending file, and this server answers one request at a time.
+//
+// Drawn hollow so they read as different from this session's filled points -
+// same place, different state, and the operator can tell at a glance what is
+// still sitting on the card.
+var unsLayer=null;
+var loadUnsynced=function(){
+ if(!haveMap)return;
+ fetch('/unsynced').then(function(r){return r.json();}).then(function(d){
+  var raw=d.u||'', parts=raw.split(';'), g=L.layerGroup();
+  var n=0;
+  for(var i=0;i<parts.length;i++){
+   var p=parts[i]; if(!p)continue;
+   var a=p.split(',');
+   if(a.length<2)continue;
+   var lon=parseFloat(a[0]), lat=parseFloat(a[1]);
+   if(!isFinite(lon)||!isFinite(lat))continue;
+   var nm=a.length>2?a[2]:'';
+   g.addLayer(L.circleMarker([lat,lon],{radius:4,color:'#f39c12',weight:2,
+     opacity:0.95,fillOpacity:0,interactive:false}));
+   n++;
+  }
+  if(unsLayer)unsLayer.remove();
+  unsLayer=g; g.addTo(map);
+  if(d.total){
+   var msg='on card, not yet uploaded: '+d.total;
+   if(d.shown<d.total)msg+=' (showing '+d.shown+')';
+   bmSay(msg);
+  }
+ }).catch(function(){});
+};
+
 function loadPoints(){
  if(!haveMap)return;
  var now=Date.now();if(now-ptsAt<60000)return;ptsAt=now;
@@ -2983,7 +4914,25 @@ static String roRow(const char *label, const String &value) {
 static String pageHead(const char *title) {
   String h = "<!DOCTYPE html><html><head>";
   h += "<meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1.0'>";
-  h += "<style>body { background-color: #2c3e50; color: white; text-align: center; font-family: sans-serif; padding-top: 4vh; font-size: 1.05em; } h3 { color:#95a5a6; margin-top:22px; font-size:0.8em; letter-spacing:1px; }</style>";
+  // The same tokens the dashboard uses, so Field Setup, the event log, Card
+  // Files and Advanced all look like one device and like the platform. Form
+  // controls are styled here too: left to the browser they render light on a
+  // near-black page, which reads as a half-finished port rather than a choice.
+  h += "<style>"
+       ":root{--bg:#14171a;--panel:#1d2126;--line:#2c3238;--text:#e9edf1;"
+       "--muted:#98a2ad;--green:#22c55e;}"
+       "body{background:var(--bg);color:var(--text);text-align:center;"
+       "font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;"
+       "padding-top:14px;font-size:1.05em;margin:0 0 26px 0;}"
+       "h2{margin:4px 0 16px 0;font-size:1.4em;}"
+       "h3{color:var(--muted);margin-top:24px;font-size:.8em;letter-spacing:1px;}"
+       "label{color:var(--muted);font-size:.82em;}"
+       "select,textarea,input[type=text],input[type=password],input[type=number]"
+       "{background:var(--panel);color:var(--text);border:1px solid var(--line);"
+       "border-radius:8px;font-family:inherit;}"
+       "hr{border:0;border-top:1px solid var(--line);}"
+       "code{color:var(--green);}"
+       "</style>";
   h += "</head><body><h2>" + String(title) + "</h2>";
   return h;
 }
@@ -2992,9 +4941,59 @@ static String pageHead(const char *title) {
 // FIELD SETUP - open to operators. Targets, control methods, job number.
 // Deliberately holds nothing sensitive and nothing that affects data quality.
 // ------------------------------------------------------------------
+// Writes one <option> per activity, straight into the streamed page.
+//
+// The value carries id|shape|species so saving needs no second read of the
+// card: the three things a slot has to remember all travel with the choice.
+// Activity ids are uuids and shapes are single words, so the separator is
+// safe.
+struct ActOptCtx { String *out; const String *selId; };
+
+static void actOption(const String &id, const String &name, const String &group,
+                      const String &shape, const String &spId,
+                      const String &spName, void *ctx) {
+  ActOptCtx *c = (ActOptCtx *)ctx;
+  String label = spName.length() ? (spName + " - " + name)
+               : (group.length() ? (group + " - " + name) : name);
+  *(c->out) += "<option value='" + htmlEscape(id) + "|" + htmlEscape(shape) +
+               "|" + htmlEscape(spId) + "'";
+  if (*(c->selId) == id) *(c->out) += " selected";
+  *(c->out) += ">" + htmlEscape(label) + "</option>";
+  // Flushed here too: 121 activities is about 7 KB, which is exactly the kind
+  // of single large allocation this page was rewritten to avoid.
+  if (c->out->length() > 1200) { server.sendContent(*(c->out)); *(c->out) = ""; }
+}
+
 void handleConfig() {
-  String html = pageHead("Field Setup");
+  // Streamed in chunks, not built as one String.
+  //
+  // This page already runs to several kilobytes: each of the four slots renders
+  // the whole species list, so 64 species is 20 KB of options before anything
+  // else. Survey activities will multiply that again. Assembling it all in
+  // memory is the same mistake the sync made with 13 KB bodies - it works until
+  // it doesn't, and then it fails as a blank page on a phone in a paddock.
+  //
+  // Every "html +=" below is unchanged. The buffer is just flushed whenever it
+  // passes a kilobyte, so peak memory is one chunk rather than the whole page.
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/html", "");
+  String html;
+  html.reserve(1600);
+  html = pageHead("Field Setup");
   html += "<form action='/saveConfig' method='POST'>";
+
+  // Drop-downs only when this unit is on EcoSync AND has lists to show. An
+  // ecosync unit that has never been online falls back to the typed fields
+  // rather than offering four empty selects, so a day's work is still possible.
+  bool ecoLists = syncEcosyncOn() && listsLoaded;
+
+  if (syncEcosyncOn() && !listsLoaded) {
+    html += "<div style='background:#c0392b; color:white; padding:10px; margin:8px auto; "
+            "width:86%; border-radius:6px; font-size:0.8em;'>"
+            "<b>No job or species lists yet</b><br>"
+            "Connect to Wi-Fi once to download them. Until then you can type the "
+            "target and method below, and the office can match them up afterwards.</div>";
+  }
 
   html += "<h3>CAPTURE SLOTS</h3>";
   html += "<div style='font-size:0.7em; color:#bdc3c7; margin:-6px 0 12px 0; padding:0 8%;'>"
@@ -3011,8 +5010,98 @@ void handleConfig() {
     String fT = "t" + n, fC = "c" + n, fM = "m" + n, fA = "a" + n, fB = "b" + n;
 
     html += "<h4 style='margin:16px 0 4px 0; color:#1abc9c;'>SLOT " + n + "</h4>";
-    html += textField("Weed / target", fT.c_str(), slotWeed[i], false, "");
-    html += textField("Control method", fC.c_str(), slotControl[i], false, "");
+
+    if (ecoLists && inSurveyMode()) {
+      html += "<label>Activity</label><br>";
+      html += "<input type='hidden' name='actn" + n + "' id='actn" + n + "'>";
+      html += "<select name='act" + n + "' id='act" + n + "' "
+              "onchange='actPick(" + n + ")' style='padding:10px; margin-bottom:4px; "
+              "width:82%; font-size:1em; text-align:center;'>";
+      html += "<option value=''>-- not set --</option>";
+      ActOptCtx ctx; ctx.out = &html; ctx.selId = &slotActivityId[i];
+      if (!forEachActivity(surveyMode, actOption, &ctx)) {
+        html += "<option value=''>could not read the activity list</option>";
+      }
+      html += "</select>";
+      html += "<div style='font-size:0.7em; color:#bdc3c7; margin-bottom:12px;'>"
+              "The capture mode follows the activity - a warren is a point, a bait "
+              "trail is a line - so it is set for you when you save.</div>";
+      // Carries the option's visible text back with the form, so the dashboard
+      // button can say "Rabbit / Signs - rabbit warren" without the save
+      // handler re-reading the card to find the name again.
+      html += "<script>var actPick=function(n){var s=document.getElementById('act'+n);"
+              "var h=document.getElementById('actn'+n);"
+              "h.value=s.selectedIndex>0?s.options[s.selectedIndex].text:'';};"
+              "actPick(" + n + ");</script>";
+    }
+
+    if (ecoLists && !inSurveyMode() && weedObsActivityId.length()) {
+      html += "<label>Record type</label><br>";
+      html += "<select name='rt" + n + "' id='rt" + n + "' onchange='rtChanged(" + n + ")' "
+              "style='padding:10px; margin-bottom:4px; width:82%; font-size:1em; text-align:center;'>";
+      html += "<option value='treatment'";
+      if (slotRecordType[i] != "observation") html += " selected";
+      html += ">Treatment</option>";
+      html += "<option value='observation'";
+      if (slotRecordType[i] == "observation") html += " selected";
+      html += ">Observation</option>";
+      html += "</select>";
+      html += "<div style='font-size:0.7em; color:#bdc3c7; margin-bottom:12px;'>"
+              "An observation records the weed with no control method. "
+              "Observations are logged as points.</div>";
+    }
+
+    if (ecoLists && !inSurveyMode()) {
+      // Species: the organisation's list, plus the operator's escape hatch.
+      html += "<label>Species</label><br>";
+      html += "<select name='sp" + n + "' id='sp" + n + "' onchange='spChanged(" + n + ")' "
+              "style='padding:10px; margin-bottom:4px; width:82%; font-size:1em; text-align:center;'>";
+      html += "<option value=''>-- not set --</option>";
+      bool known = false;
+      for (int s = 0; s < nSpecies; s++) {
+        html += "<option value='" + htmlEscape(listSpecies[s].id) + "'";
+        if (slotSpeciesId[i] == listSpecies[s].id) { html += " selected"; known = true; }
+        html += ">" + htmlEscape(listSpecies[s].name) + "</option>";
+    if (html.length() > 1200) { server.sendContent(html); html = ""; }
+      }
+      // An id that is no longer on the list keeps its own option, so opening
+      // this page cannot silently re-assign a slot the operator already set.
+      if (slotSpeciesId[i].length() && !known) {
+        html += "<option value='" + htmlEscape(slotSpeciesId[i]) + "' selected>" +
+                htmlEscape(slotWeed[i]) + " (no longer listed)</option>";
+      }
+      html += "<option value='__other'";
+      if (!slotSpeciesId[i].length() && slotSpeciesText[i].length()) html += " selected";
+      html += ">Other (type it)</option>";
+      html += "</select>";
+
+      html += "<div id='oth" + n + "' style='display:" +
+              String((!slotSpeciesId[i].length() && slotSpeciesText[i].length()) ? "block" : "none") + ";'>";
+      String fSpt = "spt" + n;
+      html += textField("Species not on the list", fSpt.c_str(), slotSpeciesText[i], false,
+                        "Sent with the record and flagged for the office to fix.");
+      html += "</div>";
+
+      html += "<div id='mtw" + n + "' style='display:" +
+              String(slotRecordType[i] == "observation" ? "none" : "block") + ";'>";
+      html += "<label>Control method</label><br>";
+      html += "<select name='mt" + n + "' id='mt" + n + "' onchange='mtPick(" + n + ")' "
+              "style='padding:10px; margin-bottom:4px; width:82%; font-size:1em; text-align:center;'>";
+      html += "<option value=''>-- use the species' usual method --</option>";
+      for (int mm = 0; mm < nMethods; mm++) {
+        html += "<option value='" + htmlEscape(listMethods[mm].id) + "'";
+        if (slotMethodId[i] == listMethods[mm].id) html += " selected";
+        html += ">" + htmlEscape(listMethods[mm].name) + "</option>";
+    if (html.length() > 1200) { server.sendContent(html); html = ""; }
+      }
+      html += "</select>";
+      html += "<div style='font-size:0.7em; color:#bdc3c7; margin-bottom:12px;'>"
+              "Leave as the default and the platform applies the species' usual method.</div>";
+      html += "</div>";
+    } else if (!ecoLists) {
+      html += textField("Weed / target", fT.c_str(), slotWeed[i], false, "");
+      html += textField("Control method", fC.c_str(), slotControl[i], false, "");
+    }
 
     html += "<label>Capture mode</label><br>";
     html += "<select name='" + fM + "' style='padding:10px; margin-bottom:4px; width:82%; font-size:1em; text-align:center;'>";
@@ -3045,15 +5134,81 @@ void handleConfig() {
     }
     html += textField("Timing A", fA.c_str(), String(slotA[i], 1), false, hintA.c_str());
     html += textField("Timing B", fB.c_str(), String(slotB[i], 1), false, hintB.c_str());
+    if (html.length() > 1200) { server.sendContent(html); html = ""; }
   }
   html += "<div style='font-size:0.7em; color:#bdc3c7; margin:0 0 12px 0; padding:0 8%;'>"
           "Save, then reopen this page to see the timing labels update for a mode you just changed.</div>";
 
   html += "<h3>JOB</h3>";
-  html += textField("Job Number (ID)", "job", currentJobNumber, false, "");
-  html += "<div style='font-size:0.7em; color:#bdc3c7; margin:-6px 0 12px 0; padding:0 8%;'>Control method is written to control_type in ArcGIS. If that field uses a coded-value domain, enter the CODE, not the description.</div>";
+  if (ecoLists) {
+    html += "<label>Job</label><br>";
+    html += "<select name='jobsel' style='padding:10px; margin-bottom:4px; width:82%; "
+            "font-size:1em; text-align:center;'>";
+    html += "<option value=''>-- not set --</option>";
+    bool knownJob = false;
+    for (int j = 0; j < nJobs; j++) {
+      html += "<option value='" + htmlEscape(listJobs[j].id) + "'";
+      if (jobId == listJobs[j].id) { html += " selected"; knownJob = true; }
+      html += ">" + htmlEscape(listJobs[j].number);
+      if (listJobs[j].title.length()) html += " - " + htmlEscape(listJobs[j].title);
+      html += "</option>";
+    if (html.length() > 1200) { server.sendContent(html); html = ""; }
+    }
+    if (jobId.length() && !knownJob) {
+      html += "<option value='" + htmlEscape(jobId) + "' selected>" +
+              htmlEscape(currentJobNumber) + " (no longer listed)</option>";
+    }
+    html += "</select>";
+    html += "<div style='font-size:0.7em; color:#bdc3c7; margin-bottom:12px;'>"
+            "Records can still be logged with no job set - the office can assign "
+            "them later. The position matters more than the label.</div>";
+  } else {
+    html += textField("Job Number (ID)", "job", currentJobNumber, false, "");
+    html += "<div style='font-size:0.7em; color:#bdc3c7; margin:-6px 0 12px 0; padding:0 8%;'>Control method is written to control_type in ArcGIS. If that field uses a coded-value domain, enter the CODE, not the description.</div>";
+  }
 
-  html += "<br><input type='submit' value='SAVE TO SD CARD' style='background-color:#27ae60; color:white; padding:15px 30px; font-size:1em; border:none; border-radius:8px;'>";
+  if (ecoLists) {
+    // Pre-select the species' usual method, and reveal the "Other" box.
+    //
+    // A plain lookup table rather than a fetch: this page is served by a
+    // single-connection web server, and a second request per drop-down change
+    // is exactly the sort of thing that makes the dashboard feel broken.
+    html += "<script>var SPM={";
+    for (int s = 0; s < nSpecies; s++) {
+      if (s) html += ",";
+      html += "'" + jsEscape(listSpecies[s].id) + "':'" + jsEscape(listSpecies[s].method) + "'";
+    if (html.length() > 1200) { server.sendContent(html); html = ""; }
+    }
+    html += "};";
+    html += "function spChanged(n){";
+    html += "var sp=document.getElementById('sp'+n), mt=document.getElementById('mt'+n),"
+            "oth=document.getElementById('oth'+n);";
+    html += "oth.style.display=(sp.value=='__other')?'block':'none';";
+    // Only fill the method when the operator has not chosen one, so a
+    // deliberate override is never undone by changing the species.
+    html += "var usual=SPM[sp.value];";
+    html += "if(usual&&(!mt.value||mt.dataset.auto=='1')){mt.value=usual;mt.dataset.auto='1';}";
+    html += "else if(mt.value)mt.dataset.auto='0';";
+    html += "}";
+    // Choosing a method by hand is what marks it deliberate. The species
+    // select had an onchange and the method select did not, so the flag was
+    // only ever SET - and the next species change undid an override that the
+    // comment above promises is respected.
+    html += "var mtPick=function(n){var mt=document.getElementById('mt'+n);";
+    html += "if(mt)mt.dataset.auto='0';};";
+    // Written as "var x = function()" to match spChanged above it, not because
+    // a named declaration would fail - the map page's raw-string JS contains
+    // seven of them and builds fine. The real raw-string trap is that nothing
+    // DEFINED below that block gets an auto-prototype; it has nothing to do
+    // with how the JavaScript inside it is written.
+    html += "var rtChanged=function(n){";
+    html += "var rt=document.getElementById('rt'+n), w=document.getElementById('mtw'+n);";
+    html += "if(w)w.style.display=(rt.value=='observation')?'none':'block';";
+    html += "};";
+    html += "</script>";
+  }
+
+  html += "<br><input type='submit' value='SAVE TO SD CARD' style='background-color:var(--green); color:#07130c; font-weight:700; padding:15px 30px; font-size:1em; border:none; border-radius:8px;'>";
   html += "</form>";
 
   // Read-only. An operator hitting rejections can see the thresholds and read
@@ -3067,12 +5222,18 @@ void handleConfig() {
   html += roRow("Smoothing tolerance", polySimplifyM > 0.0 ? String(polySimplifyM, 1) + " m" : String("off"));
   html += "<div style='font-size:0.7em; color:#7f8c8d; margin:10px 8% 0 8%;'>These control data quality and are set by your administrator. Widening them silently degrades every record.</div>";
 
+  html += "<br><br><a href='/files' style='color:#3498db; text-decoration:none; font-size:0.9em;'>\xF0\x9F\x92\xBE Card Files (map data)</a>";
+  // One tap from the dashboard on purpose. The moment this page is wanted is
+  // the moment something has just gone wrong in the field, and "Field Setup,
+  // then Card Files, then Event log" is three taps too many to talk somebody
+  // through on the phone.
+  html += "<br><br><a href='/events' style='color:#3498db; text-decoration:none; font-size:0.9em;'>\xF0\x9F\x93\x8B Event Log</a>";
   html += "<br><br><a href='/wifiscan' style='color:#3498db; text-decoration:none; font-size:0.9em;'>\xF0\x9F\x93\xB6 Wi-Fi Diagnostics</a>";
   html += "<br><br><a href='/advanced' style='color:#e67e22; text-decoration:none; font-size:0.9em;'>\xF0\x9F\x94\x92 Advanced Settings</a>";
   html += "<br><br><a href='/' style='color:#bdc3c7; text-decoration:none;'>Return to Dashboard</a>";
   html += "</body></html>";
-
-  server.send(200, "text/html", html);
+  server.sendContent(html);
+  server.sendContent("");
 }
 
 // Accepts ONLY the field-setup arguments. This endpoint is unauthenticated, so
@@ -3106,6 +5267,87 @@ void handleSaveConfig() {
   }
   if (server.hasArg("job")) currentJobNumber = argTrimmed("job");
 
+  // EcoSync drop-downs. Only read when they were actually rendered, so an
+  // esri unit's typed fields can never be clobbered by a stale form post.
+  if (syncEcosyncOn() && listsLoaded) {
+    // The activity, and with it the slot's shape and species. The three
+    // travel together in the option value so this needs no second read of
+    // lists.json - see actOption.
+    if (inSurveyMode()) {
+      for (int i = 0; i < NUM_SLOTS; i++) {
+        String ak = "act" + String(i + 1);
+        if (!server.hasArg(ak.c_str())) continue;
+        String v = server.arg(ak.c_str()); v.trim();
+        if (!v.length()) {
+          slotActivityId[i] = ""; slotActivityShape[i] = ""; slotActivitySpecies[i] = "";
+          slotActivityName[i] = ""; slotActivitySub[i] = "";
+          continue;
+        }
+        slotActivityId[i]      = csvField(v, 0, '|');
+        slotActivityShape[i]   = csvField(v, 1, '|');
+        slotActivitySpecies[i] = csvField(v, 2, '|');
+        // The label is split once here rather than looked up on every press.
+        // It goes to the survey display pair, NOT to slotWeed / slotControl:
+        // those belong to weed control and must survive a survey.
+        // The visible text of the chosen option, sent alongside the value.
+        String lbl = "";
+        String lk  = "actn" + String(i + 1);
+        if (server.hasArg(lk.c_str())) { lbl = server.arg(lk.c_str()); lbl.trim(); }
+        int sep = lbl.indexOf(" - ");
+        if (sep > 0) { slotActivityName[i] = lbl.substring(0, sep); slotActivitySub[i] = lbl.substring(sep + 3); }
+        // No species and no group - "Survey effort line" and the like. The
+        // activity name is the whole label, and the second line stays empty
+        // rather than inventing a word for it.
+        else if (lbl.length()) { slotActivityName[i] = lbl; slotActivitySub[i] = ""; }
+      }
+    }
+
+    for (int i = 0; i < NUM_SLOTS; i++) {
+      String rk = "rt" + String(i + 1);
+      if (server.hasArg(rk.c_str())) {
+        String rv = argTrimmed(rk.c_str()); rv.toLowerCase();
+        if (rv == "treatment" || rv == "observation") slotRecordType[i] = rv;
+      }
+    }
+    if (server.hasArg("jobsel")) {
+      jobId = argTrimmed("jobsel");
+      String jn = jobNumberFor(jobId);
+      if (jn.length()) currentJobNumber = jn;   // name follows the id
+    }
+    for (int i = 0; i < NUM_SLOTS; i++) {
+      String n = String(i + 1);
+      // Named Strings, NOT ("sp" + n).c_str().
+      //
+      // That temporary is destroyed at the end of the full expression, so the
+      // pointer handed to hasArg() dangles. It read freed memory and every slot
+      // came back with the same species - four buttons all saying Gazania. The
+      // existing code above has always done it this way for the same reason.
+      String fSp = "sp" + n, fSpt = "spt" + n, fMt = "mt" + n;
+      if (server.hasArg(fSp.c_str())) {
+        String v = argTrimmed(fSp.c_str());
+        if (v == "__other") {
+          slotSpeciesId[i]   = "";
+          slotSpeciesText[i] = argTrimmed(fSpt.c_str());
+          if (slotSpeciesText[i].length()) slotWeed[i] = slotSpeciesText[i];
+        } else {
+          slotSpeciesId[i]   = v;
+          slotSpeciesText[i] = "";
+          String sn = speciesNameFor(v);
+          if (sn.length()) slotWeed[i] = sn;
+        }
+      }
+      if (server.hasArg(fMt.c_str())) {
+        slotMethodId[i] = argTrimmed(fMt.c_str());
+        // Blank means "the species' usual method", which the platform resolves.
+        // Mirror it locally so the dashboard shows what will actually be filed.
+        String use = slotMethodId[i].length() ? slotMethodId[i]
+                   : (slotSpeciesId[i].length() ? speciesUsualMethod(slotSpeciesId[i]) : String(""));
+        String mn = methodNameFor(use);
+        if (mn.length()) slotControl[i] = mn;
+      }
+    }
+  }
+
   sanitiseConfig();
 
   // A target rename mid-capture would otherwise mislabel the saved feature.
@@ -3114,12 +5356,283 @@ void handleSaveConfig() {
 
   // Re-derive from the slot that is ACTUALLY selected. This used to snap back
   // to slot 1 on every save, which is why the active weed kept reverting.
-  currentWeed        = slotWeed[currentSlot];
-  currentControlType = slotControl[currentSlot];
+  currentWeed        = slotTitle(currentSlot);
+  currentControlType = slotSub(currentSlot);
   applySlotTuning();
 
   if (saveConfigToSD()) lastAction = "Field setup saved.";
   else                  lastAction = "CONFIG SAVE FAILED - check SD card";
+
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+// ------------------------------------------------------------------
+// QUICK TARGET CHANGE - one slot, reached from the dashboard.
+//
+// Field Setup renders all four slots, four copies of the species list, the
+// record-type and capture-mode selects and the tuning rows. That is twenty
+// kilobytes of page and a lot of scrolling to change one weed, and the
+// decision itself takes a second in the ute.
+//
+// It is a page of its own rather than a drop-down on the dashboard for one
+// reason: the dashboard carries <meta refresh> every ten seconds, which would
+// shut a select mid-choice. Ten seconds is not enough to find a weed in a
+// sixty-four entry list with gloves on. This page has no auto-refresh.
+//
+// Unauthenticated, exactly like /config - and like /config it touches NOTHING
+// but the slot's own species and method. No tuning, no connectivity, no key:
+// a hand-crafted POST here must not be a way around the password on /advanced.
+// ------------------------------------------------------------------
+void handleSlotQuick() {
+  int w = server.hasArg("w") ? server.arg("w").toInt() : (currentSlot + 1);
+  if (w < 1 || w > NUM_SLOTS) w = currentSlot + 1;
+  int i = w - 1;
+  String n      = String(w);
+  String letter = String((char)('A' + i));
+
+  // Streamed, for the same reason /config is: one species list is 4 KB of
+  // options and this page can be opened while a sync is holding the heap.
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/html", "");
+  String html;
+  html.reserve(1600);
+  String title = "Target " + letter;
+  html = pageHead(title.c_str());
+
+  bool ecoLists = syncEcosyncOn() && listsLoaded;
+
+  // What the slot is set to NOW, stated plainly. The operator arrived from a
+  // button carrying this text and has to be certain the page is about the slot
+  // they tapped - getting that wrong means relabelling the wrong target.
+  bool obsSlot = (!inSurveyMode() && slotRecordType[i] == "observation");
+  html += "<div style='background:var(--panel);border:1px solid var(--line);"
+          "border-radius:10px;padding:12px;margin:0 7% 18px 7%;'>";
+  html += "<div style='font-size:.72em;color:var(--muted);'>Currently</div>";
+  html += "<div style='font-size:1.15em;font-weight:700;'>" + htmlEscape(slotTitle(i)) + "</div>";
+  String sub = obsSlot ? String("Observation") : slotSub(i);
+  if (sub.length())
+    html += "<div style='font-size:.82em;color:var(--muted);'>" + htmlEscape(sub) + "</div>";
+  html += "<div style='font-size:.72em;color:var(--muted);margin-top:5px;'>" + slotMode[i] + "</div>";
+  html += "</div>";
+
+  html += "<form action='/saveSlot' method='POST'>";
+  html += "<input type='hidden' name='w' value='" + n + "'>";
+
+  if (ecoLists && inSurveyMode()) {
+    // In a survey the activity IS the target - it carries the species and the
+    // shape with it - so one select replaces both of the weed drop-downs.
+    html += "<label>Activity - " + htmlEscape(surveyName) + "</label><br>";
+    html += "<input type='hidden' name='actn" + n + "' id='actn" + n + "'>";
+    html += "<select name='act" + n + "' id='act" + n + "' onchange='actPick()' "
+            "style='padding:12px; margin-bottom:4px; width:82%; font-size:1em; text-align:center;'>";
+    html += "<option value=''>-- not set --</option>";
+    ActOptCtx ctx; ctx.out = &html; ctx.selId = &slotActivityId[i];
+    if (!forEachActivity(surveyMode, actOption, &ctx)) {
+      html += "<option value=''>could not read the activity list</option>";
+    }
+    html += "</select>";
+    html += "<div style='font-size:0.7em; color:var(--muted); margin:0 8% 14px 8%;'>"
+            "The capture mode follows the activity - a warren is a point, a bait "
+            "trail is a line - so it is set for you when you save.</div>";
+    html += "<script>function actPick(){var s=document.getElementById('act" + n + "');"
+            "document.getElementById('actn" + n + "').value="
+            "s.selectedIndex>0?s.options[s.selectedIndex].text:'';}actPick();</script>";
+  }
+  else if (ecoLists) {
+    // Species, with the same escape hatch and the same refusal to silently
+    // re-assign a slot whose id has left the list - see /config.
+    html += "<label>Species</label><br>";
+    html += "<select name='sp" + n + "' id='sp' onchange='spChanged()' "
+            "style='padding:12px; margin-bottom:4px; width:82%; font-size:1em; text-align:center;'>";
+    html += "<option value=''>-- not set --</option>";
+    bool known = false;
+    for (int sp = 0; sp < nSpecies; sp++) {
+      html += "<option value='" + htmlEscape(listSpecies[sp].id) + "'";
+      if (slotSpeciesId[i] == listSpecies[sp].id) { html += " selected"; known = true; }
+      html += ">" + htmlEscape(listSpecies[sp].name) + "</option>";
+      if (html.length() > 1200) { server.sendContent(html); html = ""; }
+    }
+    if (slotSpeciesId[i].length() && !known) {
+      html += "<option value='" + htmlEscape(slotSpeciesId[i]) + "' selected>" +
+              htmlEscape(slotWeed[i]) + " (no longer listed)</option>";
+    }
+    html += "<option value='__other'";
+    if (!slotSpeciesId[i].length() && slotSpeciesText[i].length()) html += " selected";
+    html += ">Other (type it)</option>";
+    html += "</select>";
+
+    html += "<div id='oth' style='display:" +
+            String((!slotSpeciesId[i].length() && slotSpeciesText[i].length()) ? "block" : "none") + ";'>";
+    String fSpt = "spt" + n;
+    html += textField("Species not on the list", fSpt.c_str(), slotSpeciesText[i], false,
+                      "Sent with the record and flagged for the office to fix.");
+    html += "</div>";
+
+    // An observation has no control method, so offering one here would be
+    // offering a setting with no effect.
+    html += "<div style='display:" + String(obsSlot ? "none" : "block") + ";'>";
+    html += "<label>Control method</label><br>";
+    html += "<select name='mt" + n + "' id='mt' onchange='mtPick()' "
+            "style='padding:12px; margin-bottom:4px; width:82%; font-size:1em; text-align:center;'>";
+    html += "<option value=''>-- use the species' usual method --</option>";
+    for (int mm = 0; mm < nMethods; mm++) {
+      html += "<option value='" + htmlEscape(listMethods[mm].id) + "'";
+      if (slotMethodId[i] == listMethods[mm].id) html += " selected";
+      html += ">" + htmlEscape(listMethods[mm].name) + "</option>";
+      if (html.length() > 1200) { server.sendContent(html); html = ""; }
+    }
+    html += "</select></div>";
+    if (obsSlot) {
+      html += "<div style='font-size:0.7em; color:var(--muted); margin:0 8% 14px 8%;'>"
+              "This slot records observations, so it has no control method. "
+              "Change that in Field Setup.</div>";
+    }
+
+    // Choosing a species fills in its usual method, and stops doing so the
+    // moment the operator overrides it - the same rule as /config, so the two
+    // pages cannot disagree about what a species defaults to.
+    html += "<script>var SPM={";
+    bool first = true;
+    for (int sp = 0; sp < nSpecies; sp++) {
+      if (!listSpecies[sp].method.length()) continue;
+      if (!first) html += ",";
+      first = false;
+      html += "'" + jsEscape(listSpecies[sp].id) + "':'" + jsEscape(listSpecies[sp].method) + "'";
+      if (html.length() > 1200) { server.sendContent(html); html = ""; }
+    }
+    html += "};";
+    html += "function spChanged(){var sp=document.getElementById('sp'),"
+            "mt=document.getElementById('mt'),oth=document.getElementById('oth');"
+            "oth.style.display=(sp.value=='__other')?'block':'none';"
+            "if(!mt)return;var u=SPM[sp.value];"
+            "if(u&&(!mt.value||mt.dataset.auto=='1')){mt.value=u;mt.dataset.auto='1';}"
+            "else if(mt.value)mt.dataset.auto='0';}"
+            // Choosing a method by hand is what marks it deliberate. Without
+            // this the flag stayed set from the first species pick and the
+            // next one overwrote the operator's choice.
+            "function mtPick(){var mt=document.getElementById('mt');"
+            "if(mt)mt.dataset.auto='0';}</script>";
+  }
+  else {
+    // No lists: an esri unit, or an EcoSync unit that has never been online.
+    // Typed fields, so a day's work is still possible.
+    String fT = "t" + n, fC = "c" + n;
+    html += textField("Weed / target", fT.c_str(), slotWeed[i], false, "");
+    html += textField("Control method", fC.c_str(), slotControl[i], false, "");
+  }
+
+  html += "<br><button type='submit' style='background:var(--green);color:#07130c;"
+          "padding:14px 30px;border-radius:8px;font-size:1em;border:0;font-weight:700;"
+          "font-family:inherit;cursor:pointer;'>Set Target " + letter + "</button>";
+  html += "</form>";
+
+  html += "<div style='font-size:0.7em; color:var(--muted); margin:16px 8% 0 8%;'>"
+          "Saving also makes this the active target. Capture mode and "
+          "treatment / observation are in Field Setup.</div>";
+  html += "<br><a href='/config' style='color:#3498db; text-decoration:none; font-size:0.9em;'>Field Setup</a>";
+  html += "<br><br><a href='/' style='color:var(--muted); text-decoration:none;'>Return to Dashboard</a>";
+  html += "</body></html>";
+  server.sendContent(html);
+  server.sendContent("");
+}
+
+// Accepts ONE slot's species and method and nothing else. Deliberately narrow:
+// it is unauthenticated, so every argument it reads is an argument a crafted
+// POST can set.
+void handleSaveSlot() {
+  if (rejectSpeculative()) return;
+  int w = server.hasArg("w") ? server.arg("w").toInt() : 0;
+  if (w < 1 || w > NUM_SLOTS) {
+    lastAction = "Target change ignored - no slot given";
+    server.sendHeader("Location", "/");
+    server.send(303);
+    return;
+  }
+  int i = w - 1;
+  String n = String(w);
+
+  // Saving here selects the slot, so it is the same act as tapping the target
+  // button and obeys the same rules. A line refuses - only the trigger may end
+  // one, and the operator cannot see from this page that a line is open.
+  if (polygonActive && shapeIsLine) {
+    lastAction = "LINE RECORDING - press the trigger to end it before changing target";
+    server.sendHeader("Location", "/");
+    server.send(303);
+    return;
+  }
+  // Anything else in flight is closed against the target it was STARTED with,
+  // before the labels underneath it change.
+  if (polygonActive) closePolygon("target changed", true);
+  endContinuousRun("target changed");
+
+  if (syncEcosyncOn() && listsLoaded) {
+    if (inSurveyMode()) {
+      // Named Strings, NOT ("act" + n).c_str() - see the same note in
+      // handleSaveConfig. The temporary's buffer is gone before hasArg reads it.
+      String fAct = "act" + n, fActn = "actn" + n;
+      if (server.hasArg(fAct.c_str())) {
+        String v = server.arg(fAct.c_str()); v.trim();
+        if (!v.length()) {
+          slotActivityId[i] = ""; slotActivityShape[i] = ""; slotActivitySpecies[i] = "";
+          slotActivityName[i] = ""; slotActivitySub[i] = "";
+        } else {
+          slotActivityId[i]      = csvField(v, 0, '|');
+          slotActivityShape[i]   = csvField(v, 1, '|');
+          slotActivitySpecies[i] = csvField(v, 2, '|');
+          String lbl = "";
+          if (server.hasArg(fActn.c_str())) { lbl = server.arg(fActn.c_str()); lbl.trim(); }
+          int sep = lbl.indexOf(" - ");
+          if (sep > 0) {
+            slotActivityName[i] = lbl.substring(0, sep);
+            slotActivitySub[i]  = lbl.substring(sep + 3);
+          } else if (lbl.length()) {
+            slotActivityName[i] = lbl; slotActivitySub[i] = "";
+          }
+        }
+      }
+    } else {
+      String fSp = "sp" + n, fSpt = "spt" + n, fMt = "mt" + n;
+      if (server.hasArg(fSp.c_str())) {
+        String v = argTrimmed(fSp.c_str());
+        if (v == "__other") {
+          slotSpeciesId[i]   = "";
+          slotSpeciesText[i] = argTrimmed(fSpt.c_str());
+          if (slotSpeciesText[i].length()) slotWeed[i] = slotSpeciesText[i];
+        } else {
+          slotSpeciesId[i]   = v;
+          slotSpeciesText[i] = "";
+          String sn = speciesNameFor(v);
+          if (sn.length()) slotWeed[i] = sn;
+        }
+      }
+      if (server.hasArg(fMt.c_str())) {
+        slotMethodId[i] = argTrimmed(fMt.c_str());
+        String use = slotMethodId[i].length() ? slotMethodId[i]
+                   : (slotSpeciesId[i].length() ? speciesUsualMethod(slotSpeciesId[i]) : String(""));
+        String mn = methodNameFor(use);
+        if (mn.length()) slotControl[i] = mn;
+      }
+    }
+  } else {
+    String fT = "t" + n, fC = "c" + n;
+    if (server.hasArg(fT.c_str())) slotWeed[i]    = argTrimmed(fT.c_str());
+    if (server.hasArg(fC.c_str())) slotControl[i] = argTrimmed(fC.c_str());
+  }
+
+  sanitiseConfig();
+
+  // Selecting it is the point: the operator opened this page from the slot
+  // they are about to spray with.
+  currentSlot        = i;
+  currentWeed        = slotTitle(i);
+  currentControlType = slotSub(i);
+  applySlotTuning();
+
+  if (saveConfigToSD())
+    lastAction = "Target " + String((char)('A' + i)) + ": " + currentWeed + " - " + loggingMode;
+  else
+    lastAction = "CONFIG SAVE FAILED - check SD card";
 
   server.sendHeader("Location", "/");
   server.send(303);
@@ -3393,6 +5906,53 @@ void handleAdvanced() {
   html += textField("AP window length (s)", "apwinsec", String(apWindowSec, 0), false,
                     "How long each window stays open. 30 to 600. Connect during one and it stays up. 15 min / 120 s costs about 0.3 %/h.");
 
+  html += "<h3>PROCESSOR SPEED</h3>";
+  html += "<label>CPU clock</label><br>";
+  html += "<select name='cpumhz' style='padding:10px; margin-bottom:4px; "
+          "width:82%; font-size:1em; text-align:center;'>";
+  const int cpuOpts[] = { 80, 160, 240 };
+  for (int ci = 0; ci < 3; ci++) {
+    html += "<option value='" + String(cpuOpts[ci]) + "'";
+    if (cpuMhz == cpuOpts[ci]) html += " selected";
+    html += ">" + String(cpuOpts[ci]) + " MHz</option>";
+  }
+  html += "</select>";
+  // Restart, not live. setCpuFrequencyMhz() changes the APB clock, and the
+  // UART baud divisors are derived from it - the GNSS link at 38400 would be
+  // the thing that broke, silently, mid-paddock.
+  html += "<div style='font-size:0.7em; color:#bdc3c7; margin-bottom:12px; padding:0 8%;'>"
+          "<b>Takes effect at the next restart.</b> 80 is the minimum Wi-Fi will run at "
+          "and is the default. 160 roughly halves the time it takes to build the "
+          "dashboard, which is worth trying if pages feel slow over the setup access "
+          "point. It costs battery, and it does nothing for a page that is slow because "
+          "the radio is off hunting for a network - so if 160 changes nothing, that is "
+          "the answer rather than a failed setting.</div>";
+
+  html += "<h3>UPLOAD DESTINATION</h3>";
+  html += "<label>Send records to</label><br>";
+  html += "<select name='syncto' style='padding:10px; margin-bottom:4px; width:82%; "
+          "font-size:1em; text-align:center;'>";
+  {
+    const char *opts[3]  = { "esri", "ecosync", "both" };
+    const char *names[3] = { "ArcGIS only (default)", "EcoSync only", "Both" };
+    for (int i = 0; i < 3; i++) {
+      html += "<option value='" + String(opts[i]) + "'";
+      if (syncTo == opts[i]) html += " selected";
+      html += ">" + String(names[i]) + "</option>";
+    }
+  }
+  html += "</select>";
+  html += "<div style='font-size:0.7em; color:#bdc3c7; margin-bottom:12px;'>"
+          "EcoSync needs the URL and key below. Without both, this falls back "
+          "to ArcGIS rather than logging to a card nobody collects.</div>";
+
+  html += "<h3>ECOSYNC</h3>";
+  html += textField("EcoSync URL", "ecosyncurl", ecosyncUrl, false,
+                    "The unit-sync function URL. Blank disables EcoSync upload.");
+  html += secretField("EcoSync unit key", "ecosynckey", ecosyncKey.length() > 0,
+                      "Made on the Team page under EcoSyncField units. Shown once. "
+                      "Leave blank to keep the current key.");
+
   html += "<h3>ARCGIS</h3>";
   html += secretField("API Key / Token", "token", esriToken.length() > 0,
                       "Leave blank to keep the current key. To remove it entirely, clear esri_token in config.txt on the card.");
@@ -3418,7 +5978,7 @@ void handleAdvanced() {
   html += textField("Cooldown on the same spot (s)", "pcool", String(pointCooldownS, 1), false, "Seconds before the same spot logs again");
   html += textField("Movement that logs early (m)", "pmind", String(pointMinDistM, 1), false, "Distance that releases the cooldown. 0 = plain timer.");
 
-  html += "<br><input type='submit' value='SAVE TO SD CARD' style='background-color:#27ae60; color:white; padding:15px 30px; font-size:1em; border:none; border-radius:8px;'>";
+  html += "<br><input type='submit' value='SAVE TO SD CARD' style='background-color:var(--green); color:#07130c; font-weight:700; padding:15px 30px; font-size:1em; border:none; border-radius:8px;'>";
   html += "</form>";
   html += "<br><br><a href='/config' style='color:#bdc3c7; text-decoration:none;'>Back to Field Setup</a>";
   html += "</body></html>";
@@ -3440,6 +6000,9 @@ void handleSaveAdvanced() {
   int  oldPort = nmeaPort;
   nmeaOut = server.hasArg("nmeaon");
   if (server.hasArg("nmeaport")) nmeaPort = argTrimmed("nmeaport").toInt();
+  // Read BEFORE sanitiseConfig(), which is what clamps it to 80/160/240.
+  // Anything added after that call is saved unchecked.
+  if (server.hasArg("cpumhz")) cpuMhz = argTrimmed("cpumhz").toInt();
   sanitiseConfig();
   if (nmeaOut != wasOn || nmeaPort != oldPort) {
     nmeaClient.stop();
@@ -3455,6 +6018,16 @@ void handleSaveAdvanced() {
   if (server.hasArg("apwinmin")) apWindowMin  = argTrimmed("apwinmin").toFloat();
   if (server.hasArg("apwinsec")) apWindowSec  = argTrimmed("apwinsec").toFloat();
   if (server.hasArg("token")  && server.arg("token").length()  > 0) esriToken = argTrimmed("token");
+  if (server.hasArg("syncto")) { syncTo = argTrimmed("syncto"); syncTo.toLowerCase(); }
+  if (server.hasArg("ecosyncurl")) ecosyncUrl = argTrimmed("ecosyncurl");
+  // Blank means KEEP, same rule as every other secret on this page. Without
+  // this test, opening Advanced and saving anything at all would wipe the key.
+  if (server.hasArg("ecosynckey") && server.arg("ecosynckey").length() > 0) {
+    ecosyncKey = argTrimmed("ecosynckey");
+  }
+  // Saving this page is the "config changed" event the 401/403 latch waits for.
+  // Without this, fixing a rejected key would leave the unit refusing to try.
+  ecosyncAuthFailed = false;
   if (server.hasArg("auser"))  adminUser      = argTrimmed("auser");
   if (server.hasArg("apassw") && argTrimmed("apassw").length() > 0) adminPass = argTrimmed("apassw");
   if (server.hasArg("acc"))    gpsMaxAccM     = argTrimmed("acc").toFloat();
@@ -3678,43 +6251,389 @@ int simplifyPolyline(double *xs, double *ys, int n, double epsMetres) {
 // ------------------------------------------------------------------
 // 11d. Feature builders. Return "" if the record is unusable.
 // ------------------------------------------------------------------
-String buildPointFeature(const String &line) {
-  int c1 = line.indexOf(',');            if (c1 < 0) return "";
-  int c2 = line.indexOf(',', c1 + 1);    if (c2 < 0) return "";
-  int c3 = line.indexOf(',', c2 + 1);    if (c3 < 0) return "";
-  int c4 = line.indexOf(',', c3 + 1);    if (c4 < 0) return "";
+// One field out of a stored record row, by position.
+//
+// Replaces four levels of nested indexOf in each of the three builders. Those
+// nests had been extended three times - control_type, gps_accuracy_m, then
+// run_id and capture_mode - and each extension made the next one harder. The
+// EcoSync POST builder is about to read the SAME rows, and writing that parse a
+// second time is exactly the duplication "one firmware, not two" exists to
+// avoid.
+//
+// THE TOLERANCE RULE IS THE WHOLE POINT: a field a stored row does not have
+// comes back empty, never an error. Records written by any earlier firmware
+// still upload, just without the attributes that did not exist yet.
+String csvField(const String &row, int index, char sep) {
+  int start = 0;
+  for (int i = 0; i < index; i++) {
+    int at = row.indexOf(sep, start);
+    if (at < 0) return "";          // row ends before this field exists
+    start = at + 1;
+  }
+  int end = row.indexOf(sep, start);
+  return (end < 0) ? row.substring(start) : row.substring(start, end);
+}
 
-  String weed      = line.substring(0, c1);
-  double lat       = line.substring(c1 + 1, c2).toDouble();
-  double lon       = line.substring(c2 + 1, c3).toDouble();
-  String epochStr  = line.substring(c3 + 1, c4);
+// ==========================================================================
+// ECOSYNC UPLOAD  -  POST /unit-sync
+// ==========================================================================
+//
+// Batch size is chosen for HEAP, not for the 2000-item ceiling the API allows.
+// A point is roughly 250 bytes of JSON, so 50 records is a ~13 KB body; the TLS
+// session wants 40-50 KB of its own, and Arduino String DOUBLES when it grows,
+// so the body is reserve()d up front rather than left to realloc. 800 points is
+// then 16 requests on one kept-alive connection.
+// Measured against the device, not guessed.
+//
+// 50 records is a ~13 KB body, and that returned HTTP -3 (SEND_PAYLOAD_FAILED)
+// with 99 KB of free heap. The static build figure of 240 KB "free for local
+// variables" is NOT the runtime budget - WiFi and TLS have already taken their
+// share before a sync starts, and mbedTLS wants contiguous blocks of its own
+// while sending.
+//
+// 10 records is a ~2.5 KB body, comfortably inside a single TLS record. It
+// means more requests, but they share one kept-alive connection, and a slow
+// upload beats one that cannot complete at all.
+const int    ECOSYNC_BATCH_MAX = 10;
+const int    ECOSYNC_BATCH_MIN = 3;
+int          ecosyncBatch      = ECOSYNC_BATCH_MAX;
 
-  // control_type (6th) and gps_accuracy_m (7th) were both added later. Records
-  // from earlier firmware simply have fewer fields and still upload, just
-  // without those attributes. Never require a field a stored record may lack.
-  int c5 = line.indexOf(',', c4 + 1);
-  String jobNumber, controlType, accuracyStr, runIdStr, captureMode;
-  if (c5 < 0) {
-    jobNumber = line.substring(c4 + 1);
-  } else {
-    jobNumber = line.substring(c4 + 1, c5);
-    int c6 = line.indexOf(',', c5 + 1);
-    if (c6 < 0) { controlType = line.substring(c5 + 1); }
-    else {
-      controlType = line.substring(c5 + 1, c6);
-      // run_id (8th) and capture_mode (9th) are newer again. Same rule: a
-      // record written before they existed still uploads, just without them.
-      int c7 = line.indexOf(',', c6 + 1);
-      if (c7 < 0) { accuracyStr = line.substring(c6 + 1); }
-      else {
-        accuracyStr = line.substring(c6 + 1, c7);
-        int c8 = line.indexOf(',', c7 + 1);
-        if (c8 < 0) { runIdStr = line.substring(c7 + 1); }
-        else        { runIdStr    = line.substring(c7 + 1, c8);
-                      captureMode = line.substring(c8 + 1); }
-      }
+// --- How long an upload may hold the loop -----------------------------------
+//
+// It used to be "until the backlog is gone", and on 24 Nov that was ninety
+// consecutive POSTs for 902 records. For the whole of it loop() never ran:
+// no GPS poll, no dashboard, and no trigger servicing - which is what folded
+// a day's worth of presses into single points and had the pad reported dead.
+//
+// The upload is already resumable. Every acknowledged batch writes
+// /ecosync.pos, so stopping half way through and coming back is the normal
+// case, not a special one - a flat battery mid-sync has always been handled
+// this way. All that was missing was choosing to stop.
+//
+// So an upload now runs for a slice and then returns, and loop() calls it
+// again next pass. The backlog still clears in one sitting; it just clears
+// with the trigger alive. 1.5 s is long enough for several batches and short
+// enough that a press waits no longer than one GPS epoch for its position.
+const unsigned long ECOSYNC_SLICE_MS = 1500;
+bool          ecosyncResume    = false;   // a slice ended with work left over
+
+// --- The TLS connection, kept alive ACROSS slices ---------------------------
+//
+// This has to outlive one slice, and the first version of the slicing did not
+// let it. The client was a local in syncEcosyncData, so every slice destroyed
+// the connection and the next one paid for a fresh TLS handshake - certificate
+// bundle and all - to send ten records. 471 records became roughly fifty
+// handshakes, each of them seconds long and every one of them inside loop().
+//
+// In the field that read as "the sync is stuck": loop times of 5.7 s, a peak of
+// 122 s, and ten records a slice. Before slicing there was ONE handshake for
+// ninety POSTs, which is exactly why the 902-record upload went up cleanly.
+//
+// So the connection is owned here and torn down only when the whole backlog is
+// finished or the sync gives up. HTTPClient's setReuse(true) then does what it
+// was always meant to do.
+// Created per sync, not once. The first version of this kept ONE object for
+// the life of the unit and called stop() on it between syncs. On ESP32 a
+// WiFiClientSecure that has been stopped does not reliably re-establish: the
+// first sync after a boot worked and every one after it failed in about two
+// seconds with sent 0, on 104 KB of free heap - healthy memory, dead socket.
+// Proved in the field on 25 Nov by rebooting and syncing, which worked.
+//
+// So the object lives exactly as long as one backlog. Slices within a sync
+// share it, which is the whole point of the change that introduced it, and the
+// next sync starts from a clean one.
+// Free heap and the largest single block it can still hand out. The gap
+// between them is fragmentation, and fragmentation is what breaks TLS
+// while the total still looks healthy - 88 KB free and a handshake that
+// cannot find 16 KB in one piece.
+String heapNote() {
+  return String(ESP.getFreeHeap()) + " (largest " + String(ESP.getMaxAllocHeap()) + ")";
+}
+
+// Requests that have completed on the CURRENT connection, and reconnects
+// spent this cycle. Together they tell a stale keep-alive from a real
+// failure: a request that fails when an earlier one has already succeeded on
+// the same socket is the socket, not the request.
+int ecosyncPostsOnConn = 0;
+int ecosyncReconnects  = 0;
+const int ECOSYNC_MAX_RECONNECTS = 3;
+
+WiFiClientSecure *ecosyncClient = nullptr;
+
+// The HTTPClient lives as long as the connection does, and it HAS to.
+//
+// ~HTTPClient() calls _client->stop() unconditionally - it does not consult
+// _reuse or _canReuse, which only end() does. So an HTTPClient declared inside
+// the send loop tore down the TLS session every single POST, and
+// setReuse(true) never did anything at all because the object never survived
+// to reuse the socket.
+//
+// The cost was a full handshake per ten records: POSTs of 8-12 seconds and the
+// heap swinging 95 KB -> 116 KB every slice as the session was freed. On a
+// marginal link it was also a fresh chance to fail every ten records, which is
+// where the HTTP -1 and -11 kept coming from.
+HTTPClient *ecosyncHttp = nullptr;
+
+// The last HTTP code any EcoSync request returned. Recorded so a sync_fail
+// event names the actual failure instead of leaving it to be guessed - the
+// 25 Nov failure cost a field test that one number would have answered.
+int ecosyncLastHttpCode = 0;
+
+void ecosyncTlsClose() {
+  // HTTP first: its destructor calls stop() on the client, so the client has to
+  // still exist when it runs.
+  if (ecosyncHttp) { delete ecosyncHttp; ecosyncHttp = nullptr; }
+  if (!ecosyncClient) return;
+  ecosyncClient->stop();
+  delete ecosyncClient;
+  ecosyncClient = nullptr;
+}
+
+// --- Tracks ------------------------------------------------------------------
+//
+// Thinning, from the spec: about one point per 5 s or 3 m moved. CONTINUOUS
+// writes a point every slotA seconds with no distance gate at all - deliberately,
+// because standing still working one patch is exactly when the points matter -
+// so a stationary minute can be sixty rows that describe one spot. Those are
+// worth keeping on the card as treatment evidence and are not worth sending as
+// a line.
+// Either test keeps a point, which is the usual way round: distance carries the
+// shape of the trail, and the time term is a heartbeat so that standing still
+// reads as time spent there rather than as one point with a long gap after it.
+//
+// Worth looking at on the map before it is settled. Measured against synthetic
+// runs, 150 rows a second apart at walking pace thin to 50, and a stationary
+// minute thins to 12. Twelve points on one spot may still be more than a trail
+// needs - if so, raise ECOSYNC_TRACK_MIN_S rather than dropping the time test,
+// because without it a stationary hour vanishes entirely.
+const unsigned long ECOSYNC_TRACK_MIN_S = 5;
+const double        ECOSYNC_TRACK_MIN_M = 3.0;
+
+// Points per piece, one piece per POST. A point is about 38 characters, so 60
+// is a body of roughly 2.3 KB - inside the ~2.7 KB that ten records proved
+// safe at 98 KB of heap, and nowhere near the 13 KB that failed. At one point
+// per 5 s that is five minutes of run in a piece.
+const int           ECOSYNC_TRACK_PTS   = 60;
+const char*  ECOSYNC_POS_PATH = "/ecosync.pos";
+const char*  ECOSYNC_REJECTS  = "/sync_rejects.log";
+
+
+unsigned long ecosyncNextAttemptMs = 0;
+int           ecosyncBackoffStep   = 0;
+const unsigned long ECOSYNC_BACKOFF_MS[6] = { 5000UL,  5000UL,   5000UL,
+                                              30000UL, 120000UL, 600000UL };
+const int ECOSYNC_BACKOFF_LAST = 5;
+int           ecosyncRejectCount   = 0;
+String        ecosyncStatus        = "";
+
+void loadEcosyncPos() {
+  posPts = posPoly = posLine = posTrack = posSurvey = 0;
+  trkPrevRun = ""; trkPrevLat = 0.0; trkPrevLon = 0.0; trkPrevEpoch = 0;
+  if (!sdReady || !SD.exists(ECOSYNC_POS_PATH)) return;
+  File f = SD.open(ECOSYNC_POS_PATH, FILE_READ);
+  if (!f) return;
+  while (f.available()) {
+    String l = f.readStringUntil('\n'); l.trim();
+    int eq = l.indexOf('=');
+    if (eq < 1) continue;
+    String k = l.substring(0, eq), v = l.substring(eq + 1);
+    if      (k == "pts")  posPts   = v.toInt();
+    else if (k == "poly") posPoly  = v.toInt();
+    else if (k == "line") posLine  = v.toInt();
+    else if (k == "trk")  posTrack = v.toInt();
+    else if (k == "srv")  posSurvey = v.toInt();
+    else if (k == "trkprev") {
+      // run,lat,lon,epoch - the last point of the last piece sent for that run.
+      // An unparseable value just means no overlap, which costs a small gap
+      // rather than a wrong line, so there is nothing to recover from here.
+      trkPrevRun   = csvField(v, 0, ',');
+      trkPrevLat   = csvField(v, 1, ',').toDouble();
+      trkPrevLon   = csvField(v, 2, ',').toDouble();
+      trkPrevEpoch = strtoul(csvField(v, 3, ',').c_str(), NULL, 10);
     }
   }
+  f.close();
+  Serial.println("ecosync.pos: pts " + String(posPts) + ", poly " + String(posPoly) +
+                 ", line " + String(posLine) + ", trk " + String(posTrack) +
+                 ", srv " + String(posSurvey) +
+                 (trkPrevRun.length() ? (", joining run " + trkPrevRun) : ""));
+}
+
+// Written after EVERY acknowledged batch, not once at the end. A unit that
+// loses power mid-sync must not re-send the whole morning - harmless thanks to
+// the stable ids, but slow and confusing.
+void saveEcosyncPos() {
+  if (!sdReady) return;
+  File f = SD.open(ECOSYNC_POS_PATH, FILE_WRITE);   // truncates
+  if (!f) return;
+  f.println("pts="  + String(posPts));
+  f.println("poly=" + String(posPoly));
+  f.println("line=" + String(posLine));
+  f.println("trk="  + String(posTrack));
+  f.println("srv="  + String(posSurvey));
+  if (trkPrevRun.length()) {
+    f.println("trkprev=" + trkPrevRun + "," + String(trkPrevLat, 6) + "," +
+              String(trkPrevLon, 6) + "," + String(trkPrevEpoch));
+  }
+  f.close();
+}
+
+// A record id that is stable AND unique.
+//
+// The spec recommends kind letter + epoch ms. Alone that collides: CONTINUOUS
+// and LINE can write several rows inside one second, and the platform silently
+// ignores a repeated id - so a collision would present as lost records rather
+// than as an error. The row's byte offset is already stable, because the file
+// is append-only, so it is appended to break ties.
+String ecosyncRecordId(char kind, const String &epochSecs, long rowOffset) {
+  return String(kind) + epochSecs + "000-" + String(rowOffset);
+}
+
+// "lon,lat;lon,lat;" as stored  ->  "[lon,lat],[lon,lat]" for JSON.
+// Returns the number of vertices so the caller can enforce the API minimums.
+int ecosyncCoordPairs(const String &coordStr, String &out) {
+  int n = 0; out = "";
+  int start = 0;
+  while (start < (int)coordStr.length()) {
+    int semi = coordStr.indexOf(';', start);
+    String pair = (semi < 0) ? coordStr.substring(start) : coordStr.substring(start, semi);
+    pair.trim();
+    if (pair.length()) {
+      int comma = pair.indexOf(',');
+      if (comma > 0) {
+        if (n) out += ",";
+        out += "[" + pair.substring(0, comma) + "," + pair.substring(comma + 1) + "]";
+        n++;
+      }
+    }
+    if (semi < 0) break;
+    start = semi + 1;
+  }
+  return n;
+}
+
+// The id/job/species/method part every kind shares.
+static String ecosyncCommon(const String &weed, const String &spId,
+                            const String &mId, const String &jId) {
+  String s;
+  s += ",\"job\":"    + (jId.length()  ? "\"" + jsonEscape(jId)  + "\"" : String("null"));
+  // "Other (type it)": no id, so the name travels as species_text and the
+  // platform files it with a note for the office to resolve.
+  if (spId.length()) {
+    s += ",\"species\":\"" + jsonEscape(spId) + "\"";
+  } else {
+    s += ",\"species\":null";
+    if (weed.length()) s += ",\"species_text\":\"" + jsonEscape(weed) + "\"";
+  }
+  s += ",\"method\":" + (mId.length() ? "\"" + jsonEscape(mId) + "\"" : String("null"));
+  return s;
+}
+
+// Returns "" when the row cannot make a valid record, so a bad row is skipped
+// rather than poisoning the whole batch.
+String ecosyncPointJson(const String &row, long off) {
+  String weed = csvField(row, 0, ',');
+  String lat  = csvField(row, 1, ',');
+  String lon  = csvField(row, 2, ',');
+  String ep   = csvField(row, 3, ',');
+  if (!lat.length() || !lon.length() || !ep.length()) return "";
+  String acc  = csvField(row, 6, ',');
+  String run  = csvField(row, 7, ',');
+  String mode = csvField(row, 8, ','); mode.trim(); mode.toLowerCase();
+  if (mode != "point" && mode != "line" && mode != "area") mode = "point";
+
+  String j = "{\"id\":\"" + ecosyncRecordId('p', ep, off) + "\"";
+  j += ecosyncCommon(weed, csvField(row, 9, ','), csvField(row, 10, ','), csvField(row, 11, ','));
+  j += ",\"at\":" + ep + "000";
+  j += ",\"lon\":" + lon + ",\"lat\":" + lat;
+  if (acc.length() && acc.toFloat() > 0) j += ",\"acc\":" + acc;
+  j += ",\"mode\":\"" + mode + "\"";
+  if (run.length() && run != "0") j += ",\"run\":\"r" + run + "\"";
+  j += "}";
+  return j;
+}
+
+// A survey record. Same row layout as a point, plus the activity id in column
+// 12, and NO method - an observation is something seen, not something done.
+String ecosyncSurveyJson(const String &row, long off) {
+  String act = csvField(row, 12, ',');
+  if (!act.length()) return "";          // written by a build that had no activity id
+  String weed = csvField(row, 0, ',');
+  String lat  = csvField(row, 1, ',');
+  String lon  = csvField(row, 2, ',');
+  String ep   = csvField(row, 3, ',');
+  if (!lat.length() || !lon.length() || !ep.length()) return "";
+  String acc  = csvField(row, 6, ',');
+  String spId = csvField(row, 9, ',');
+  String jId  = csvField(row, 11, ',');
+
+  String j = "{\"id\":\"" + ecosyncRecordId('v', ep, off) + "\"";
+  j += ",\"activity\":\"" + jsonEscape(act) + "\"";
+  j += ",\"job\":" + (jId.length() ? "\"" + jsonEscape(jId) + "\"" : String("null"));
+  if (spId.length()) {
+    j += ",\"species\":\"" + jsonEscape(spId) + "\"";
+  } else {
+    j += ",\"species\":null";
+    if (weed.length()) j += ",\"species_text\":\"" + jsonEscape(weed) + "\"";
+  }
+  j += ",\"at\":" + ep + "000";
+  j += ",\"lon\":" + lon + ",\"lat\":" + lat;
+  if (acc.length() && acc.toFloat() > 0) j += ",\"acc\":" + acc;
+  j += "}";
+  return j;
+}
+
+String ecosyncShapeJson(const String &row, long off, bool isLine) {
+  String weed = csvField(row, 0, '|');
+  String co   = csvField(row, 1, '|');
+  String ep   = csvField(row, 2, '|');
+  if (!co.length() || !ep.length()) return "";
+  String acc  = csvField(row, 5, '|');
+
+  String pairs;
+  int n = ecosyncCoordPairs(co, pairs);
+  // The API minimums. A shape below them is rejected server-side anyway, so
+  // skipping it here saves a round trip and a rejects-log entry.
+  if (isLine ? (n < 2) : (n < 3)) return "";
+
+  String j = "{\"id\":\"" + ecosyncRecordId(isLine ? 'l' : 'a', ep, off) + "\"";
+  j += ecosyncCommon(weed, csvField(row, 6, '|'), csvField(row, 7, '|'), csvField(row, 8, '|'));
+  j += ",\"at\":" + ep + "000";
+  j += isLine ? (",\"coords\":[" + pairs + "]")
+              : (",\"rings\":[[" + pairs + "]]");
+  if (acc.length() && acc.toFloat() > 0) j += ",\"acc\":" + acc;
+  j += "}";
+  return j;
+}
+
+void logEcosyncReject(const String &kind, const String &id, const String &why) {
+  ecosyncRejectCount++;
+  if (!sdReady) return;
+  File f = SD.open(ECOSYNC_REJECTS, FILE_APPEND);
+  if (!f) return;
+  f.println(String(live_epoch) + "," + kind + "," + id + "," + why);
+  f.close();
+}
+
+
+String buildPointFeature(const String &line) {
+  // Column order, append-only. Anything new goes on the END so every row ever
+  // written still reads correctly:
+  //   0 weed  1 lat  2 lon  3 epoch  4 job  5 control  6 acc  7 run  8 mode
+  //   9 species_id  10 method_id  11 job_id        <- added 23 Nov 2026
+  String weed        = csvField(line, 0, ',');
+  String latStr      = csvField(line, 1, ',');
+  String lonStr      = csvField(line, 2, ',');
+  String epochStr    = csvField(line, 3, ',');
+  String jobNumber   = csvField(line, 4, ',');
+  String controlType = csvField(line, 5, ',');
+  String accuracyStr = csvField(line, 6, ',');
+  String runIdStr    = csvField(line, 7, ',');
+  String captureMode = csvField(line, 8, ',');
+
+  if (!latStr.length() || !lonStr.length() || !epochStr.length()) return "";
+  double lat = latStr.toDouble();
+  double lon = lonStr.toDouble();
   captureMode.trim();
 
   // Reject null island and out-of-range coordinates.
@@ -3749,27 +6668,17 @@ String buildPointFeature(const String &line) {
 }
 
 String buildPolygonFeature(const String &line) {
-  int p1 = line.indexOf('|');            if (p1 < 0) return "";
-  int p2 = line.indexOf('|', p1 + 1);    if (p2 < 0) return "";
-  int p3 = line.indexOf('|', p2 + 1);    if (p3 < 0) return "";
+  // Pipe-delimited. Append-only, same rule as points:
+  //   0 weed  1 coords  2 epoch  3 job  4 control  5 acc
+  //   6 species_id  7 method_id  8 job_id          <- added 23 Nov 2026
+  String weed        = csvField(line, 0, '|');
+  String coordStr    = csvField(line, 1, '|');
+  String epochStr    = csvField(line, 2, '|');
+  String jobNumber   = csvField(line, 3, '|');
+  String controlType = csvField(line, 4, '|');
+  String accuracyStr = csvField(line, 5, '|');
 
-  String weed      = line.substring(0, p1);
-  String coordStr  = line.substring(p1 + 1, p2);
-  String epochStr  = line.substring(p2 + 1, p3);
-
-  // control_type (5th) and gps_accuracy_m (6th) are later additions; older
-  // records have fewer fields and must still upload.
-  int p4 = line.indexOf('|', p3 + 1);
-  String jobNumber, controlType, accuracyStr;
-  if (p4 < 0) {
-    jobNumber = line.substring(p3 + 1);
-  } else {
-    jobNumber = line.substring(p3 + 1, p4);
-    int p5 = line.indexOf('|', p4 + 1);
-    if (p5 < 0) { controlType = line.substring(p4 + 1); }
-    else        { controlType = line.substring(p4 + 1, p5);
-                  accuracyStr = line.substring(p5 + 1); }
-  }
+  if (!coordStr.length() || !epochStr.length()) return "";
 
   // Static so these do not land on the stack.
   double *xs = shapeXs;      // shared buffers - see the note at MAX_POLY_VERTICES
@@ -3882,25 +6791,17 @@ String buildPolygonFeature(const String &line) {
 // but the ring is never closed and winding order is meaningless - ArcGIS only
 // enforces clockwise outer rings on polygons.
 String buildLineFeature(const String &line) {
-  int p1 = line.indexOf('|');            if (p1 < 0) return "";
-  int p2 = line.indexOf('|', p1 + 1);    if (p2 < 0) return "";
-  int p3 = line.indexOf('|', p2 + 1);    if (p3 < 0) return "";
+  // Same column order as polygons:
+  //   0 weed  1 coords  2 epoch  3 job  4 control  5 acc
+  //   6 species_id  7 method_id  8 job_id          <- added 23 Nov 2026
+  String weed        = csvField(line, 0, '|');
+  String coordStr    = csvField(line, 1, '|');
+  String epochStr    = csvField(line, 2, '|');
+  String jobNumber   = csvField(line, 3, '|');
+  String controlType = csvField(line, 4, '|');
+  String accuracyStr = csvField(line, 5, '|');
 
-  String weed      = line.substring(0, p1);
-  String coordStr  = line.substring(p1 + 1, p2);
-  String epochStr  = line.substring(p2 + 1, p3);
-
-  int p4 = line.indexOf('|', p3 + 1);
-  String jobNumber, controlType, accuracyStr;
-  if (p4 < 0) {
-    jobNumber = line.substring(p3 + 1);
-  } else {
-    jobNumber = line.substring(p3 + 1, p4);
-    int p5 = line.indexOf('|', p4 + 1);
-    if (p5 < 0) { controlType = line.substring(p4 + 1); }
-    else        { controlType = line.substring(p4 + 1, p5);
-                  accuracyStr = line.substring(p5 + 1); }
-  }
+  if (!coordStr.length() || !epochStr.length()) return "";
 
   double *lxs = shapeXs;     // same buffers as the polygon builder
   double *lys = shapeYs;
@@ -3987,6 +6888,882 @@ String buildLineFeature(const String &line) {
 // ------------------------------------------------------------------
 // 11e. POST one batch, with retries
 // ------------------------------------------------------------------
+// ==========================================================================
+// ECOSYNC LISTS  -  GET /unit-sync  ->  /lists.json  ->  in-memory drop-downs
+// ==========================================================================
+//
+// Two separable steps on purpose:
+//   fetchEcosyncLists()  network -> /lists.json   (needs signal)
+//   loadEcosyncLists()   /lists.json -> RAM       (works forever offline)
+//
+// Boot always does the second. The first is attempted when there is a link.
+// A unit that has been online once keeps working for days without signal,
+// which is the entire point of writing the file rather than holding the reply.
+
+// Only the fields the unit actually uses. Everything else is discarded as it
+// streams, so neither the heap nor the card carries fields nobody reads.
+// jobs[].site is in the API but unused - the Field Setup drop-down shows
+// "number - title" - so it is deliberately not in this filter.
+static void buildListsFilter(JsonDocument &filter) {
+  filter["version"] = true;
+  filter["unit"]["name"] = true;
+  JsonObject j = filter["jobs"].add<JsonObject>();
+  j["id"] = true; j["number"] = true; j["title"] = true;
+  JsonObject s = filter["species"].add<JsonObject>();
+  s["id"] = true; s["name"] = true; s["method"] = true;
+  JsonObject m = filter["methods"].add<JsonObject>();
+  m["id"] = true; m["name"] = true;
+  // Only the id. The rest of the activity - shape, pick, kinds, value - is not
+  // needed until the survey modes land, and keeping it out of the filter keeps
+  // it out of the heap.
+  JsonObject w = filter["weed_observations"].add<JsonObject>();
+  w["id"] = true;
+  // Surveys: the id and name, and NOT the activities. Adding "activities" here
+  // would pull all 121 of them into the document at boot, which is the whole
+  // thing this design avoids.
+  JsonObject sv = filter["surveys"].add<JsonObject>();
+  sv["id"] = true; sv["name"] = true;
+}
+
+// Parse /lists.json from the card into the arrays above.
+//
+// Reads from the File stream, not from a String. A 30-species reply is small,
+// but the habit matters: the ArcGIS sync already learned that building big
+// Strings in heap is what strands this device.
+// --- Reading one survey's activities, on demand ----------------------------
+//
+// Called only while Field Setup is being drawn, or when an activity is chosen.
+// Both happen with the unit idle at ~119 KB free, where a filtered document
+// holding 121 activities (roughly 25 KB) is affordable. Nothing is kept
+// afterwards: the caller copies out the few fields it needs and the document
+// is freed on return.
+//
+// This is the difference between "the lists are too big for the unit" and
+// "the lists are too big to KEEP on the unit". Only the second is true.
+//
+// cb is called once per activity in the chosen survey, with the species name
+// already resolved from survey_species so the caller never has to look it up.
+bool forEachActivity(const String &surveyId, ActivityFn cb, void *ctx) {
+  if (!sdReady || !SD.exists(LISTS_PATH)) return false;
+  File f = SD.open(LISTS_PATH, FILE_READ);
+  if (!f) return false;
+
+  JsonDocument filter;
+  JsonObject sv = filter["surveys"].add<JsonObject>();
+  sv["id"] = true; sv["name"] = true;
+  JsonObject ac = sv["activities"].add<JsonObject>();
+  ac["id"] = true; ac["name"] = true; ac["group"] = true;
+  ac["shape"] = true; ac["species"] = true;
+  JsonObject sp = filter["survey_species"].add<JsonObject>();
+  sp["id"] = true; sp["name"] = true;
+
+  JsonDocument doc;
+  DeserializationError err =
+      deserializeJson(doc, f, DeserializationOption::Filter(filter));
+  f.close();
+  if (err) {
+    Serial.println("activities: lists.json parse failed: " + String(err.c_str()));
+    return false;
+  }
+
+  for (JsonObject s : doc["surveys"].as<JsonArray>()) {
+    if (String((const char*)(s["id"] | "")) != surveyId) continue;
+    JsonArray acts = s["activities"].as<JsonArray>();
+    for (JsonObject a : acts) {
+      String aid = a["id"] | "";
+      if (!aid.length()) continue;
+      String spId = a["species"].isNull() ? String("") : String((const char*)(a["species"] | ""));
+      // Resolve the species name here rather than making every caller walk
+      // survey_species again - the document is already open and it is the
+      // difference between "Active warren" and "Rabbit / Active warren".
+      String spName = "";
+      if (spId.length()) {
+        for (JsonObject q : doc["survey_species"].as<JsonArray>()) {
+          if (String((const char*)(q["id"] | "")) == spId) {
+            spName = q["name"] | ""; break;
+          }
+        }
+      }
+      cb(aid, String((const char*)(a["name"] | "")),
+         a["group"].isNull() ? String("") : String((const char*)(a["group"] | "")),
+         a["shape"].isNull() ? String("point") : String((const char*)(a["shape"] | "")),
+         spId, spName, ctx);
+    }
+    break;                 // one survey, and its id is unique
+  }
+  return true;
+}
+
+bool loadEcosyncLists() {
+  nJobs = nSpecies = nMethods = 0;
+  listsTruncated = false;
+  if (!sdReady || !SD.exists(LISTS_PATH)) {
+    listsLoaded = false;
+    listsStatus = "not downloaded";
+    return false;
+  }
+  File f = SD.open(LISTS_PATH, FILE_READ);
+  if (!f) { listsLoaded = false; listsStatus = "could not open"; return false; }
+
+  JsonDocument filter;
+  buildListsFilter(filter);
+  JsonDocument doc;
+  DeserializationError err =
+      deserializeJson(doc, f, DeserializationOption::Filter(filter));
+  f.close();
+
+  if (err) {
+    // Do NOT delete the file. A parse failure might be this firmware's fault,
+    // and the file is the only copy of the lists on a unit with no signal.
+    listsLoaded = false;
+    listsStatus = String("unreadable (") + err.c_str() + ")";
+    Serial.println("lists.json parse failed: " + String(err.c_str()));
+    return false;
+  }
+
+  listsVersion  = doc["version"] | "";
+  listsUnitName = doc["unit"]["name"] | "";
+
+  weedObsActivityId = "";
+  for (JsonObject o : doc["weed_observations"].as<JsonArray>()) {
+    weedObsActivityId = o["id"] | "";
+    if (weedObsActivityId.length()) break;      // there is only ever one
+  }
+
+  nSurveys = 0;
+  for (JsonObject o : doc["surveys"].as<JsonArray>()) {
+    if (nSurveys >= MAX_SURVEYS) { listsTruncated = true; break; }
+    listSurveys[nSurveys].id   = o["id"]   | "";
+    listSurveys[nSurveys].name = o["name"] | "";
+    if (listSurveys[nSurveys].id.length()) nSurveys++;
+  }
+  // The name the dashboard shows follows the list, so a survey renamed in the
+  // office shows its new name here without the operator touching anything.
+  if (inSurveyMode()) {
+    for (int i = 0; i < nSurveys; i++) {
+      if (listSurveys[i].id == surveyMode) { surveyName = listSurveys[i].name; break; }
+    }
+  }
+
+  for (JsonObject o : doc["jobs"].as<JsonArray>()) {
+    if (nJobs >= MAX_JOBS) { listsTruncated = true; break; }
+    listJobs[nJobs].id     = o["id"]     | "";
+    listJobs[nJobs].number = o["number"] | "";
+    listJobs[nJobs].title  = o["title"]  | "";
+    if (listJobs[nJobs].id.length()) nJobs++;
+  }
+  for (JsonObject o : doc["species"].as<JsonArray>()) {
+    if (nSpecies >= MAX_SPECIES) { listsTruncated = true; break; }
+    listSpecies[nSpecies].id     = o["id"]   | "";
+    listSpecies[nSpecies].name   = o["name"] | "";
+    // null is normal here: a species with no usual method.
+    listSpecies[nSpecies].method = o["method"].isNull() ? String("")
+                                                        : String(o["method"] | "");
+    if (listSpecies[nSpecies].id.length()) nSpecies++;
+  }
+  for (JsonObject o : doc["methods"].as<JsonArray>()) {
+    if (nMethods >= MAX_METHODS) { listsTruncated = true; break; }
+    listMethods[nMethods].id   = o["id"]   | "";
+    listMethods[nMethods].name = o["name"] | "";
+    if (listMethods[nMethods].id.length()) nMethods++;
+  }
+
+  listsLoaded = (nJobs > 0 || nSpecies > 0 || nMethods > 0);
+  listsStatus = String(nJobs) + " jobs, " + String(nSpecies) + " species, " +
+                String(nMethods) + " methods" +
+                (listsTruncated ? " (TRUNCATED - more than this unit holds)" : "");
+  Serial.println("Lists loaded: " + listsStatus +
+                 (listsVersion.length() ? "  version " + listsVersion : ""));
+  if (listsTruncated) {
+    Serial.println("WARNING: the organisation has more list entries than this "
+                   "build holds. Raise MAX_JOBS / MAX_SPECIES / MAX_METHODS.");
+  }
+  return listsLoaded;
+}
+
+// Download the lists. Returns true only when /lists.json was actually replaced.
+//
+// Streams the body straight to /lists.tmp and renames only after it parses, so
+// a drop-out mid-download can never destroy a good set of lists. Exactly the
+// pattern config.txt uses, and for the same reason - that one was learned the
+// hard way.
+bool fetchEcosyncLists() {
+  if (!ecosyncReady())              { listsStatus = "no key set"; return false; }
+  if (WiFi.status() != WL_CONNECTED){ return false; }
+  if (!sdReady)                     { return false; }
+
+  WiFiClientSecure client;
+  // The core's root bundle rather than one pinned root: Supabase changing
+  // certificate authority would silently break a pinned unit in the field, and
+  // /ca.pem is pinned to the ArcGIS chain, not this host.
+  client.setCACertBundle(rootca_crt_bundle_start,
+                         (size_t)(rootca_crt_bundle_end - rootca_crt_bundle_start));
+  client.setTimeout(15000);
+
+  HTTPClient http;
+  http.setTimeout(15000);
+  http.setConnectTimeout(8000);
+  if (!http.begin(client, ecosyncUrl)) {
+    Serial.println("lists: http.begin() failed");
+    return false;
+  }
+  // The ONLY auth. No Supabase JWT, no apikey header - sending either is a
+  // misunderstanding of this endpoint, not belt and braces.
+  http.addHeader("x-unit-key", ecosyncKey);
+
+  int code = http.GET();
+  if (code != 200) {
+    http.end();
+    if (code == 401)      { ecosyncAuthFailed = true; listsStatus = "key not accepted"; }
+    else if (code == 403) { ecosyncAuthFailed = true; listsStatus = "unit turned off"; }
+    else                  { listsStatus = "GET failed (" + String(code) + ")"; }
+    Serial.println("lists: GET returned " + String(code));
+    return false;
+  }
+  ecosyncAuthFailed = false;
+
+  SD.remove(LISTS_TMP);
+  File out = SD.open(LISTS_TMP, FILE_WRITE);
+  if (!out) { http.end(); listsStatus = "card not writable"; return false; }
+
+  // Straight from the socket to the card. Never into a String - the reply is
+  // small today, but the size is the organisation's to change, not ours.
+  int declared = http.getSize();          // -1 when the reply is chunked
+  int written  = http.writeToStream(&out);
+  out.flush();
+  out.close();
+  http.end();
+
+  // Size is read AFTER close, from a fresh handle.
+  //
+  // Reading out.size() while the handle was still open for writing reported 0
+  // on a download that had actually succeeded - the bytes were still buffered
+  // and not yet on the card. That cost a boot cycle to find, so all three
+  // numbers are logged now and the on-disk size is the one that decides.
+  size_t wrote = 0;
+  {
+    File chk = SD.open(LISTS_TMP, FILE_READ);
+    if (chk) { wrote = chk.size(); chk.close(); }
+  }
+  Serial.println("lists: content-length " + String(declared) +
+                 ", stream wrote " + String(written) +
+                 ", on card " + String((int)wrote) + " bytes");
+
+  if (written < 0 || wrote < LISTS_MIN_BYTES) {
+    SD.remove(LISTS_TMP);
+    listsStatus = "download incomplete";
+    Serial.println("lists: download incomplete - keeping any previous lists");
+    return false;
+  }
+
+  // Parse the TEMP file before it is allowed to become the real one. A reply
+  // that arrived whole but is not what we expect must not replace a good file.
+  {
+    File chk = SD.open(LISTS_TMP, FILE_READ);
+    if (!chk) { SD.remove(LISTS_TMP); listsStatus = "verify failed"; return false; }
+    JsonDocument filter; buildListsFilter(filter);
+    JsonDocument probe;
+    DeserializationError e =
+        deserializeJson(probe, chk, DeserializationOption::Filter(filter));
+    chk.close();
+    if (e) {
+      SD.remove(LISTS_TMP);
+      listsStatus = String("bad reply (") + e.c_str() + ")";
+      Serial.println("lists: downloaded file does not parse - keeping the old one");
+      return false;
+    }
+  }
+
+  SD.remove(LISTS_PATH);
+  if (!SD.rename(LISTS_TMP, LISTS_PATH)) {
+    SD.remove(LISTS_TMP);
+    listsStatus = "rename failed";
+    return false;
+  }
+  Serial.println("lists: downloaded " + String((int)wrote) + " bytes");
+  bool ok = loadEcosyncLists();
+  // Names follow the lists. A species renamed on the platform shows its new
+  // name on the dashboard without the operator touching anything.
+  refreshSlotNamesFromLists();
+  // The heading caches its text, so push the corrected names into it too.
+  currentWeed        = slotTitle(currentSlot);
+  currentControlType = slotSub(currentSlot);
+  return ok;
+}
+
+
+// The upload itself.
+//
+// One queue file at a time, one batch at a time, each batch acknowledged before
+// its offset moves. Never rewrites a CSV. Never blocks for long: short timeouts,
+// and it runs from the same sync slot the ArcGIS upload already used, so the
+// trigger keeps being serviced.
+
+// Build the TLS and HTTP clients for one sync. Factored out of
+// syncEcosyncData so a stale connection can be dropped and remade MID-CYCLE.
+//
+// That is also why neither sender takes a WiFiClientSecure& any more: a
+// reference handed in at the top of a sync would dangle the instant this
+// deleted the object underneath it.
+//
+// --- The TLS handshake has its OWN timeout, defaulting to TWO MINUTES.
+//
+// NetworkClientSecure.cpp sets handshake_timeout = 120000 in its constructor.
+// setConnectTimeout() does not touch it - that bounds the TCP connect, and the
+// handshake happens after. A unit that reaches the socket but cannot finish
+// TLS sat there for 120 s with the dashboard dead: 003 on 30 Nov logged
+// "held loop 120385ms", the default to the millisecond. The setter takes
+// SECONDS; it multiplies by 1000 internally.
+//
+// ARMED CHANGES THE ANSWER. Twenty seconds suits a unit parked with a backlog
+// to shift. It does not suit one being sprayed with. 003, 2 Dec:
+//
+//   sync_slow,  held loop 21684ms, 0 sent
+//   loop_stall, 21799ms, mode POINT, armed y
+//
+// Twenty-two seconds of dead dashboard mid-run to learn the handshake was
+// never going to complete. So the budget follows the state: fail fast while
+// the trigger is live, wait properly when nobody is spraying.
+bool ecosyncTlsOpen() {
+  ecosyncTlsClose();                 // never leak a half-built pair
+  ecosyncClient = new WiFiClientSecure();
+  if (!ecosyncClient) {              // no exceptions on this core
+    ecosyncStatus = "out of memory";
+    Serial.println("ecosync: could not allocate the TLS client");
+    return false;
+  }
+  // Pinned anchors when the card has them, the core bundle otherwise - and
+  // the other one on the next attempt if this one fails, so neither a stale
+  // bundle nor a rotated intermediate can strand a unit permanently.
+  if (ecosyncCa.length() && !ecosyncCaFallback) {
+    ecosyncClient->setCACert(ecosyncCa.c_str());
+  } else {
+    ecosyncClient->setCACertBundle(rootca_crt_bundle_start,
+                                   (size_t)(rootca_crt_bundle_end - rootca_crt_bundle_start));
+    if (ecosyncCa.length()) Serial.println("ecosync: trying the core root bundle this attempt");
+  }
+  ecosyncClient->setHandshakeTimeout(systemArmed ? 8 : 20);
+
+  ecosyncHttp = new HTTPClient();
+  if (!ecosyncHttp) {
+    ecosyncTlsClose();
+    ecosyncStatus = "out of memory";
+    Serial.println("ecosync: could not allocate the HTTP client");
+    return false;
+  }
+  // HTTP -11 is a READ timeout: connected, request sent, no reply in time.
+  // NOTE: WiFiClientSecure::setTimeout() is Stream::setTimeout and never
+  // touches the socket. These two are the ones that bite.
+  ecosyncHttp->setTimeout(systemArmed ? 8000 : 20000);
+  ecosyncHttp->setConnectTimeout(systemArmed ? 6000 : 15000);
+  ecosyncHttp->setReuse(true);
+  ecosyncPostsOnConn = 0;            // nothing has succeeded on THIS socket yet
+  return true;
+}
+
+bool ecosyncSendFile(const char *path,
+                     long *pos, char kind, int &sentOut, bool *moreToDo) {
+  if (!SD.exists(path)) return true;
+  File f = SD.open(path, FILE_READ);
+  if (!f) return false;
+  unsigned long sliceStart = millis();
+  if (*pos > 0 && *pos <= (long)f.size()) f.seek(*pos);
+  else if (*pos > (long)f.size()) {
+    // The file shrank - it was cleared or replaced. Start again rather than
+    // skip everything; the ids make the re-send harmless.
+    Serial.println("ecosync: " + String(path) + " is shorter than the saved "
+                   "offset, starting from the beginning.");
+    *pos = 0; f.seek(0);
+  }
+
+  bool allOk = true;
+  while (f.available()) {
+    String body;
+    body.reserve(16384);
+    body = "{\"firmware\":\"" + firmwareReport() + "\",\"";
+    body += (kind == 'p') ? "points"
+          : (kind == 'l') ? "lines"
+          : (kind == 'v') ? "surveys" : "areas";
+    body += "\":[";
+
+    int  inBatch = 0;
+    long batchStart = f.position();   // to re-send this batch after a reconnect
+    long lineStart = batchStart;
+    long batchEnd  = lineStart;
+    while (f.available() && inBatch < ecosyncBatch) {
+      lineStart = f.position();
+      String row = f.readStringUntil('\n');
+      row.trim();
+      long after = f.position();
+      if (!row.length()) { batchEnd = after; continue; }
+      String rec = (kind == 'p') ? ecosyncPointJson(row, lineStart)
+                 : (kind == 'v') ? ecosyncSurveyJson(row, lineStart)
+                                 : ecosyncShapeJson(row, lineStart, kind == 'l');
+      if (rec.length()) {
+        if (inBatch) body += ",";
+        body += rec;
+        inBatch++;
+      } else {
+        // Unusable row. Counted and stepped over - leaving it would stall the
+        // queue behind it forever, which is worse than one lost record.
+        logEcosyncReject(String(kind), "offset " + String(lineStart), "row not usable");
+      }
+      batchEnd = after;
+    }
+    body += "]}";
+
+    if (inBatch == 0) { *pos = batchEnd; break; }
+
+    // Logged every time, because the margin is the thing we could not see.
+    // A failure now reports the body size and the heap it had to work with,
+    // rather than leaving us to infer both from a bare error number.
+    Serial.println("ecosync: POST " + String(inBatch) + " recs, " +
+                   String(body.length()) + " bytes, heap " + heapNote());
+
+    // Shared, not local: see the note on ecosyncHttp. Timeouts and reuse are
+    // set once when it is created.
+    HTTPClient &http = *ecosyncHttp;
+    if (!http.begin(*ecosyncClient, ecosyncUrl)) { f.close(); return false; }
+    http.addHeader("x-unit-key", ecosyncKey);
+    http.addHeader("content-type", "application/json");
+    unsigned long postStart = millis();
+    int code = http.POST(body);
+    ecosyncLastHttpCode = code;
+
+    if (code == 200) {
+      String reply = http.getString();
+      http.end();
+      JsonDocument filter;
+      filter["version"] = true;
+      JsonObject r = filter["rejected"].add<JsonObject>();
+      r["kind"] = true; r["id"] = true; r["why"] = true;
+      JsonDocument rd;
+      if (!deserializeJson(rd, reply, DeserializationOption::Filter(filter))) {
+        for (JsonObject o : rd["rejected"].as<JsonArray>()) {
+          logEcosyncReject(String((const char*)(o["kind"] | "?")),
+                           String((const char*)(o["id"]   | "?")),
+                           String((const char*)(o["why"]  | "?")));
+        }
+        String v = rd["version"] | "";
+        // A changed version means the office edited the lists while we were
+        // out. Refreshing is cheap and keeps the drop-downs honest.
+        if (v.length() && v != listsVersion) listsNeedRefresh = true;
+      }
+      // Rejected records are marked synced too: the spec is explicit that a
+      // rejected record will never succeed, so retrying it would stall the
+      // queue behind it every cycle, forever.
+      *pos = batchEnd;
+      saveEcosyncPos();
+      sentOut += inBatch;
+      ecosyncPostsOnConn++;
+      ecosyncBackoffStep = 0;
+      // Earn the size back gradually after a shrink, so a one-off memory
+      // squeeze does not leave the unit crawling for the rest of the day.
+      if (ecosyncBatch < ECOSYNC_BATCH_MAX) ecosyncBatch++;
+    } else if (code == 401 || code == 403) {
+      http.end(); f.close();
+      ecosyncAuthFailed = true;
+      ecosyncStatus = (code == 401) ? "key not accepted" : "unit turned off";
+      Serial.println("ecosync: " + ecosyncStatus + " - stopping until config changes");
+      return false;
+    } else if (code == 400 || code == 413) {
+      http.end();
+      // Our bug, not a transient one. Step over the batch so it cannot be
+      // retried forever, and leave the evidence on the card.
+      logEcosyncReject(String(kind), "batch at " + String(*pos),
+                       "HTTP " + String(code) + " - firmware bug, batch skipped");
+      Serial.println("ecosync: HTTP " + String(code) + " - skipping batch");
+      *pos = batchEnd;
+      saveEcosyncPos();
+      allOk = false;
+    } else {
+      http.end();
+      // A STALE KEEP-ALIVE, not a bad request.
+      //
+      // 003's event log, 2 Dec, three cycles running:
+      //   sync_slow, held loop 20597ms, 4 sent
+      //   sync_fail, HTTP -11, sent 4
+      // One POST lands, the next gets no answer at all and burns the whole
+      // read timeout, and the cycle is then thrown away - four records per
+      // twenty-nine seconds. The connection died between requests; the
+      // request was fine.
+      //
+      // So: if something has already succeeded on this socket, the socket is
+      // the suspect. Drop it, open a new one, and re-send THIS batch from the
+      // offset that was never advanced. No halving - size is not involved -
+      // and no backoff, because the other queues have done nothing wrong.
+      //
+      // Self-limiting: a new connection starts with ecosyncPostsOnConn at 0,
+      // so a failure on a fresh socket falls straight through to the real
+      // failure path below. The cap only bounds how long one cycle can run.
+      if (code < 0 && ecosyncPostsOnConn > 0 &&
+          ecosyncReconnects < ECOSYNC_MAX_RECONNECTS) {
+        ecosyncReconnects++;
+        Serial.println("ecosync: HTTP " + String(code) + " after " +
+                       String(millis() - postStart) +
+                       "ms on a reused connection - reopening (" +
+                       String(ecosyncReconnects) + "/" +
+                       String(ECOSYNC_MAX_RECONNECTS) + "), heap " + heapNote());
+        if (ecosyncTlsOpen()) {
+          f.seek(batchStart);        // the offset never moved; re-send it
+          continue;
+        }
+        f.close();
+        return false;
+      }
+      f.close();
+      // -3 is SEND_PAYLOAD_FAILED and -11 is READ_TIMEOUT. The original note
+      // here said both meant the request was too big for the memory available.
+      // The field data says otherwise: on 1 Dec, POSTs SUCCEEDED at 47160 and
+      // 42424 bytes free and FAILED at 89952 and 83132. Free heap predicts
+      // neither outcome. Both codes are far more often a slow or lossy link.
+      //
+      // The halving stays - a smaller body is less to lose and less to
+      // retransmit on a bad path - but it is a hedge, not a diagnosis.
+      if ((code == -3 || code == -11) && ecosyncBatch > ECOSYNC_BATCH_MIN) {
+        ecosyncBatch /= 2;
+        if (ecosyncBatch < ECOSYNC_BATCH_MIN) ecosyncBatch = ECOSYNC_BATCH_MIN;
+        Serial.println("ecosync: send failed - batch size now " + String(ecosyncBatch));
+      }
+      Serial.println("ecosync: HTTP " + String(code) + " after " +
+                     String(millis() - postStart) + "ms, RSSI " +
+                     String(WiFi.RSSI()) + " dBm, anchors " +
+                     String((ecosyncCa.length() && !ecosyncCaFallback) ? "pinned" : "bundle") +
+                     " - will retry, heap " + heapNote());
+      // mbedTLS keeps the real reason. HTTPClient flattens "certificate
+      // rejected", "connection refused" and "socket died" all into -1, which
+      // is how a certificate fault spent a day looking like a network fault.
+      if (code < 0 && ecosyncClient) {
+        char why[160] = {0};
+        int  rc = ecosyncClient->lastError(why, sizeof(why));
+        if (rc) Serial.println("ecosync:   TLS says: " + String(rc) + " " + String(why));
+        else    Serial.println("ecosync:   TLS says nothing - it never reached the handshake");
+        // What mbedTLS thinks the date is. A certificate cannot verify against
+        // a clock that is wrong, however good the certificate is.
+        Serial.println(String("ecosync:   system clock: ") + String((unsigned long)time(nullptr)) +
+                       (clockSet ? " (set from GNSS)" : " (NEVER SET - every certificate reads as not yet valid)"));
+      }
+      return false;      // offset untouched, so nothing is lost
+    }
+
+    // --- End of slice ------------------------------------------------------
+    //
+    // Checked AFTER a batch, never before, so every call makes progress: a
+    // budget tested at the top of the loop would let a slow pass starve the
+    // queue forever without sending anything.
+    //
+    // The offset is already saved and the file is closed, so the resume is an
+    // ordinary fresh call. Records logged in the gap land at the end of the
+    // file and go up in a later slice.
+    if (millis() - sliceStart >= ECOSYNC_SLICE_MS && f.available()) {
+      f.close();
+      *moreToDo = true;
+      return allOk;
+    }
+  }
+  f.close();
+  return allOk;
+}
+
+// ---------------------------------------------------------------------------
+// Tracks
+// ---------------------------------------------------------------------------
+// Until now /pending_track.csv was written, counted on the dashboard, and in
+// ecosync mode NEVER SENT. The ArcGIS path has always uploaded it to its own
+// point service; syncEcosyncData simply had no case for it, so a unit set to
+// ecosync wrote every CONTINUOUS run to the card and silently kept it. That is
+// data loss, not a missing feature, and it is why this went in before surveys.
+//
+// The file holds the same twelve columns as /pending.csv - a track row IS a
+// point row with captureMode CONTINUOUS and a run id in column 7 - so there is
+// no new format to parse. What differs is the shape of the request: the
+// platform wants one object per RUN carrying an array of [lon, lat, epoch_ms],
+// and joins pieces of the same run into a single line.
+//
+// Rows of one run are contiguous, because the file is append-only and a run is
+// one unbroken trigger hold. So this streams, breaks a piece when the run id
+// changes or the piece is full, and never holds more than one piece in memory.
+bool ecosyncSendTracks(long *pos,
+                       int &sentOut, bool *moreToDo) {
+  if (!SD.exists(PENDING_TRACK)) return true;
+  File f = SD.open(PENDING_TRACK, FILE_READ);
+  if (!f) return false;
+  if (*pos > 0 && *pos <= (long)f.size()) f.seek(*pos);
+  else if (*pos > (long)f.size()) {
+    Serial.println("ecosync: pending_track.csv is shorter than the saved offset, "
+                   "starting from the beginning.");
+    *pos = 0; f.seek(0);
+    trkPrevRun = "";          // the run we were joining to no longer exists
+  }
+
+  unsigned long sliceStart = millis();
+  bool allOk = true;
+
+  while (f.available()) {
+    String pts;  pts.reserve(2816);
+    int    nPts     = 0;
+    String runId    = "";
+    String jobRef   = "";
+    long   pieceEnd = f.position();
+    long   pieceStart = pieceEnd;
+    double kLat = 0.0, kLon = 0.0;         // last point KEPT, for thinning
+    unsigned long kEp = 0;
+    bool   haveKept  = false;
+    bool   prepended = false;              // this piece opens with the join point
+
+    while (f.available() && nPts < ECOSYNC_TRACK_PTS) {
+      long   rowStart = f.position();
+      String row = f.readStringUntil('\n');
+      row.trim();
+      long after = f.position();
+      if (!row.length()) { pieceEnd = after; continue; }
+
+      String run = csvField(row, 7, ',');
+      if (!runId.length()) {
+        runId  = run;
+        jobRef = csvField(row, 11, ',');
+        // Join to the previous piece of this same run so the line is continuous.
+        if (trkPrevRun.length() && trkPrevRun == runId) {
+          pts += "[" + String(trkPrevLon, 6) + "," + String(trkPrevLat, 6) + "," +
+                 String(trkPrevEpoch) + "000]";
+          nPts++;
+          kLat = trkPrevLat; kLon = trkPrevLon; kEp = trkPrevEpoch;
+          haveKept  = true;
+          prepended = true;
+        }
+      } else if (run != runId) {
+        // A different run starts on this row. End the piece WITHOUT consuming
+        // it - seeking back is what keeps one run per request.
+        f.seek(rowStart);
+        break;
+      }
+
+      double lat = csvField(row, 1, ',').toDouble();
+      double lon = csvField(row, 2, ',').toDouble();
+      unsigned long ep = strtoul(csvField(row, 3, ',').c_str(), NULL, 10);
+      // 0,0 is the Gulf of Guinea, never South Australia: a row with no fix.
+      if (lat == 0.0 && lon == 0.0) { pieceEnd = after; continue; }
+
+      bool keep = !haveKept ||
+                  (ep >= kEp + ECOSYNC_TRACK_MIN_S) ||
+                  (metresBetween(kLat, kLon, lat, lon) >= ECOSYNC_TRACK_MIN_M);
+      if (keep) {
+        if (nPts) pts += ",";
+        // Epoch SECONDS on the card, milliseconds on the wire - the same
+        // scaling the record ids do.
+        pts += "[" + String(lon, 6) + "," + String(lat, 6) + "," +
+               String(ep) + "000]";
+        nPts++;
+        kLat = lat; kLon = lon; kEp = ep;
+        haveKept = true;
+      }
+      pieceEnd = after;
+    }
+
+    // A line needs two points. One row on its own is a trigger tap in
+    // CONTINUOUS mode, not a trail; it is stepped over and recorded, because a
+    // row that silently disappears is the thing that costs an afternoon.
+    if (nPts < 2) {
+      if (pieceEnd <= pieceStart) break;        // no progress: refuse to spin
+      if (nPts == 1) {
+        logEcosyncReject("t", "run " + runId + " at " + String(pieceStart),
+                         "only one usable point - too short for a line");
+      }
+      *pos = pieceEnd;
+      saveEcosyncPos();
+      continue;
+    }
+
+    String body = "{\"firmware\":\"" + firmwareReport() + "\",\"tracks\":[{\"run\":\"r" + runId + "\"";
+    if (jobRef.length()) body += ",\"job\":\"" + jobRef + "\"";
+    body += ",\"points\":[" + pts + "]}]}";
+
+    Serial.println("ecosync: POST track run " + runId + ", " + String(nPts) +
+                   " pts, " + String(body.length()) + " bytes, heap " + heapNote());
+
+    HTTPClient &http = *ecosyncHttp;
+    if (!http.begin(*ecosyncClient, ecosyncUrl)) { f.close(); return false; }
+    http.addHeader("x-unit-key", ecosyncKey);
+    http.addHeader("content-type", "application/json");
+    unsigned long postStart = millis();
+    int code = http.POST(body);
+    ecosyncLastHttpCode = code;
+
+    if (code == 200) {
+      String reply = http.getString();
+      http.end();
+      JsonDocument filter;
+      filter["version"] = true;
+      JsonObject r = filter["rejected"].add<JsonObject>();
+      r["kind"] = true; r["id"] = true; r["why"] = true;
+      JsonDocument rd;
+      if (!deserializeJson(rd, reply, DeserializationOption::Filter(filter))) {
+        for (JsonObject o : rd["rejected"].as<JsonArray>()) {
+          logEcosyncReject(String((const char*)(o["kind"] | "?")),
+                           String((const char*)(o["id"]   | "?")),
+                           String((const char*)(o["why"]  | "?")));
+        }
+        String v = rd["version"] | "";
+        if (v.length() && v != listsVersion) listsNeedRefresh = true;
+      }
+      *pos = pieceEnd;
+      // Remember the last point so the NEXT piece of this run joins onto it.
+      trkPrevRun   = runId;
+      trkPrevLat   = kLat;
+      trkPrevLon   = kLon;
+      trkPrevEpoch = kEp;
+      saveEcosyncPos();
+      // The join point is re-sent, not newly sent. Counting it would make the
+      // dashboard read "66 sent" for a 60-row file, which invites exactly the
+      // wrong conclusion about duplicates.
+      sentOut += nPts - (prepended ? 1 : 0);
+    } else if (code == 401 || code == 403) {
+      http.end(); f.close();
+      ecosyncAuthFailed = true;
+      ecosyncStatus = (code == 401) ? "key not accepted" : "unit turned off";
+      Serial.println("ecosync: " + ecosyncStatus + " - stopping until config changes");
+      return false;
+    } else if (code == 400 || code == 413) {
+      http.end();
+      // Ours to fix, not transient. Step over it so it cannot be retried for
+      // ever, and leave the evidence on the card.
+      logEcosyncReject("t", "run " + runId + " at " + String(pieceStart),
+                       "HTTP " + String(code) + " - firmware bug, piece skipped");
+      Serial.println("ecosync: track HTTP " + String(code) + " - skipping piece");
+      *pos = pieceEnd;
+      trkPrevRun = "";        // the join point was never stored at the far end
+      saveEcosyncPos();
+      allOk = false;
+    } else {
+      http.end(); f.close();
+      Serial.println("ecosync: track HTTP " + String(code) + " after " +
+                     String(millis() - postStart) + "ms, RSSI " +
+                     String(WiFi.RSSI()) + " dBm - will retry, heap " + heapNote());
+      return false;          // offset untouched, so nothing is lost
+    }
+
+    if (millis() - sliceStart >= ECOSYNC_SLICE_MS && f.available()) {
+      f.close();
+      *moreToDo = true;
+      return allOk;
+    }
+  }
+  f.close();
+  return allOk;
+}
+
+void syncEcosyncData() {
+  // Each of these closes the client first. A slice can be left part-way
+  // through with the connection still open, and if Wi-Fi then drops the object
+  // would sit there holding its buffers until some later sync happened to
+  // finish cleanly.
+  if (!ecosyncReady())   { ecosyncTlsClose(); ecosyncStatus = "no key set";  return; }
+  if (ecosyncAuthFailed) { ecosyncTlsClose(); return; }
+  if (!sdReady)          { ecosyncTlsClose(); ecosyncStatus = "NO SD CARD";  return; }
+  if (WiFi.status() != WL_CONNECTED) {
+    ecosyncTlsClose();
+    ecosyncStatus = "WIFI ERROR - check config";
+    return;
+  }
+
+  // Built once per connection, not once per slice. Re-applying the cert
+  // bundle to a live connection is pointless and expensive.
+  if (!ecosyncClient && !ecosyncTlsOpen()) return;
+  ecosyncReconnects = 0;            // a fresh cycle gets its full allowance
+
+  unsigned long syncStart = millis();
+  int  sent = 0;
+  bool more = false;
+
+  // Each queue is independent: a failure in one must not hold up the others,
+  // so a false from one does NOT skip the next. Running out of slice does,
+  // because the whole point is to hand the loop back.
+  bool a = ecosyncSendFile(PENDING_PTS,  &posPts,  'p', sent, &more);
+
+  // If the FIRST queue failed with a negative code, the network is down for all
+  // of them and the other three cannot succeed - they can only each spend
+  // another connect timeout and another handshake timeout finding that out.
+  // Queue independence is for server-side failures, where one kind of record
+  // can be rejected while another is accepted. It is meaningless when the
+  // socket never opens.
+  bool netDown = (!a && ecosyncLastHttpCode < 0);
+  if (netDown) {
+    Serial.println("ecosync: connection failed (HTTP " + String(ecosyncLastHttpCode) +
+                   ") - skipping the other queues this cycle");
+  }
+
+  bool b = (more || netDown) ? true : ecosyncSendFile(PENDING_LINE, &posLine, 'l', sent, &more);
+  bool c = (more || netDown) ? true : ecosyncSendFile(PENDING_POLY, &posPoly, 'a', sent, &more);
+  // Tracks last. They are the bulkiest queue and the least urgent - a missing
+  // spray record is a gap in the evidence, a missing trail is a gap in the
+  // story - so the records that matter most go up while the signal is known
+  // good.
+  bool v = (more || netDown) ? true : ecosyncSendFile(PENDING_SURVEY, &posSurvey, 'v', sent, &more);
+  bool d = (more || netDown) ? true : ecosyncSendTracks(&posTrack, sent, &more);
+
+  if (more) {
+    // Mid-upload. Not a success and not a failure, so neither the backoff nor
+    // the SUCCESS message applies - but the COUNT is still recalculated.
+    //
+    // It was skipped here at first, on the grounds that scanning the pending
+    // file between slices would reintroduce the stall. That was wrong twice
+    // over. The scan starts at the acknowledged offset, so it shrinks as the
+    // upload progresses rather than costing the same every time, and leaving
+    // it out froze the "471 waiting to upload" figure for the entire upload -
+    // so a sync that was working looked like a sync that was stuck, which is
+    // the one thing the number exists to tell you.
+    recoverUnsyncedCounts();
+    ecosyncResume = true;
+    ecosyncStatus = "uploading... " + String(unsyncedPoints) + " left";
+    Serial.println("ecosync: slice " + String(millis() - syncStart) + "ms, " +
+                   String(sent) + " sent so far, more to go, heap " + heapNote());
+    return;
+  }
+
+  // Nothing left to send, or we have given up for now. Either way the backlog
+  // is no longer in flight, so the TLS session and its ~30 KB go back to the
+  // heap rather than being held across an idle unit's whole afternoon.
+  ecosyncTlsClose();
+
+  recoverUnsyncedCounts();
+
+  if (millis() - syncStart > 2500) {
+    logEvent("sync_slow", "held loop " + String(millis() - syncStart) +
+                          "ms, " + String(sent) + " sent");
+  }
+
+  if (a && b && c && v && d) {
+    ecosyncBackoffStep = 0;
+    ecosyncNextAttemptMs = 0;
+    ecosyncStatus = sent ? ("SUCCESS! " + String(sent) + " sent") : "nothing to send";
+  } else if (!ecosyncAuthFailed) {
+    int s = ecosyncBackoffStep;
+    if (s > ECOSYNC_BACKOFF_LAST) s = ECOSYNC_BACKOFF_LAST;
+    ecosyncNextAttemptMs = millis() + ECOSYNC_BACKOFF_MS[s];
+    if (ecosyncBackoffStep < ECOSYNC_BACKOFF_LAST) ecosyncBackoffStep++;
+    Serial.println("ecosync: next attempt in " +
+                   String(ECOSYNC_BACKOFF_MS[s] / 1000) + "s (no tap needed)");
+    ecosyncStatus = "SYNC ERROR - retrying";
+    // Swap anchors for the next go. One of the two verifies this host; which
+    // one is not something the unit can know in advance, and it changes when
+    // either Google or the core's bundle moves.
+    if (ecosyncCa.length() && ecosyncLastHttpCode < 0) {
+      ecosyncCaFallback = !ecosyncCaFallback;
+      Serial.println(String("ecosync: next attempt will use ") +
+                     (ecosyncCaFallback ? "the core root bundle" : "the pinned anchors"));
+    }
+    logEvent("sync_fail", "HTTP " + String(ecosyncLastHttpCode) + " after " +
+                          String(millis() - syncStart) + "ms, sent " +
+                          String(sent) + ", batch " + String(ecosyncBatch) +
+                          ", armed " + String(systemArmed ? "y" : "n") +
+                          ", backoff step " + String(ecosyncBackoffStep));
+  }
+  if (ecosyncRejectCount) {
+    ecosyncStatus += " (" + String(ecosyncRejectCount) + " rejected)";
+  }
+  Serial.println("ecosync: " + ecosyncStatus + ", heap " + heapNote());
+}
+
 bool postBatch(WiFiClientSecure &client, const char *url,
                const String &featuresJson, int count) {
   // rollbackOnFailure makes ArcGIS apply the batch all-or-nothing, which is
@@ -4024,7 +7801,7 @@ bool postBatch(WiFiClientSecure &client, const char *url,
     // send-payload-failed and -5 is connection-lost, both of which usually
     // mean memory rather than anything wrong at the far end.
     Serial.println("Batch attempt " + String(attempt) + " failed (HTTP " +
-                   String(code) + ", free heap " + String(ESP.getFreeHeap()) +
+                   String(code) + ", free heap " + heapNote() +
                    "): " + resp.substring(0, 200));
     if (attempt < 3) delay(1000L * attempt);
   }
@@ -4167,7 +7944,7 @@ void syncStoredData() {
   // Printed because a shortage here does not announce itself: TLS simply stops
   // being able to open a connection, and the upload failures look like network
   // faults. Below about 40 KB free, suspect memory before suspecting ArcGIS.
-  Serial.println("Free heap: " + String(ESP.getFreeHeap()) + " bytes");
+  Serial.println("Free heap: " + heapNote() + " bytes");
 
   if (!sdReady) {
     lastSyncStatus = "NO SD CARD";
@@ -4318,14 +8095,20 @@ void setup() {
   Serial.println("CPU clock set to " + String(getCpuFrequencyMhz()) + " MHz");
 
   loadCaCertFromSD();
+  loadEcosyncCaFromSD();
+  // Offsets BEFORE the count. recoverUnsyncedCounts() subtracts what the
+  // platform has already acknowledged, and with posPts still 0 it reported the
+  // whole file - 904 at boot against a true 902, which then "changed" after the
+  // first sync attempt and looked like records appearing from nowhere.
+  if (syncEcosyncOn()) loadEcosyncPos();
   recoverUnsyncedCounts();
 
   // After the counts are read, so the recovered ring increments an accurate
   // total rather than being counted twice.
   recoverPolygonJournal();
   currentSlot        = 0;
-  currentWeed        = slotWeed[0];
-  currentControlType = slotControl[0];
+  currentWeed        = slotTitle(0);
+  currentControlType = slotSub(0);
   applySlotTuning();
 
   // Latch the trigger in hardware. The pin used to be read once per pass of
@@ -4451,6 +8234,33 @@ void setup() {
     Serial.println("mDNS responder started at " + mdnsHostname() + ".local");
   }
 
+  // Lists: load from the card FIRST, then refresh if there is a link.
+  //
+  // That order is the offline guarantee. A unit that has been online once comes
+  // up with working drop-downs whether or not it has signal today, and a failed
+  // refresh leaves the last good set in place rather than an empty page.
+  if (syncEcosyncOn()) {
+    loadEcosyncLists();
+    refreshSlotNamesFromLists();
+    currentWeed        = slotTitle(currentSlot);
+    currentControlType = slotSub(currentSlot);
+    if (WiFi.status() == WL_CONNECTED && ecosyncReady() && !listsLoaded) {
+      // Only when we have NOTHING. A set already on the card is left alone:
+      // the version in the next POST reply is what says it is stale, and
+      // refreshing then costs nothing because the upload is already done.
+      fetchEcosyncLists();
+    } else if (listsLoaded) {
+      Serial.println("Lists already on the card (version " +
+                     (listsVersion.length() ? listsVersion : String("unknown")) +
+                     ") - not re-downloading. The platform tells us when they change.");
+    } else if (!ecosyncReady()) {
+      Serial.println("EcoSync: no key set - lists not downloaded.");
+    } else if (!listsLoaded) {
+      Serial.println("EcoSync: offline and no /lists.json yet - connect to "
+                     "Wi-Fi once to download the job and species lists.");
+    }
+  }
+
   // Start the window clock even when the AP never came up.
   //
   // apStoppedAt is set by stopAccessPoint(), and the periodic window will not
@@ -4496,16 +8306,32 @@ void setup() {
   });
   server.on("/setMode",     HTTP_GET,  handleSetMode);
   server.on("/setTarget",   HTTP_GET,  handleSetTarget);
+  server.on("/setSurvey",   HTTP_GET,  handleSetSurvey);
+  server.on("/logpoint",    HTTP_GET,  handleLogPoint);
   server.on("/forceSync",   HTTP_GET,  handleForceSync);
   server.on("/dismiss",     HTTP_GET,  handleDismiss);
   server.on("/map",         HTTP_GET,  handleMap);
   server.on("/linedata",    HTTP_GET,  handleLineData);
+  server.on("/unsynced",    HTTP_GET,  handleUnsynced);
   server.on("/config",       HTTP_GET,  handleConfig);        // open to operators
   server.on("/saveConfig",   HTTP_POST, handleSaveConfig);    // field fields only
+  server.on("/slot",         HTTP_GET,  handleSlotQuick);     // one slot, from the dashboard
+  server.on("/saveSlot",     HTTP_POST, handleSaveSlot);      // that slot's species + method
   server.on("/gstretry",   HTTP_GET,  handleGstRetry);
   server.on("/wifiscan",     HTTP_GET,  handleWifiScan);      // diagnostics, open
   server.on("/advanced",     HTTP_GET,  handleAdvanced);      // password protected
   server.on("/saveAdvanced", HTTP_POST, handleSaveAdvanced);
+  // Card files over Wi-Fi. All three are behind the Advanced password, and the
+  // upload's own handler re-checks it because it sees the body first.
+  server.on("/files",        HTTP_GET,  handleFiles);
+  server.on("/events",       HTTP_GET,  handleEvents);   // open: read it over the phone
+  server.on("/delete",       HTTP_GET,  handleDeleteFile);
+  server.on("/upload",       HTTP_POST, handleUploadDone, handleUploadData);
+
+  // Anything not matched above lands here. handleStatic serves /web/ off the SD
+  // card and 404s everything else - including, deliberately, config.txt.
+  server.onNotFound(handleStatic);
+
   Serial.println(systemArmed
                  ? "Ready. System is ARMED."
                  : "Ready. SAFETY IS ON - tap ARM on the dashboard before spraying.");
@@ -4532,8 +8358,51 @@ void loop() {
 
   if (triggerSync) {
     triggerSync = false;
-    syncStoredData();
-    lastAction = lastSyncStatus;
+    // In ecosync mode the ArcGIS upload does not run AT ALL - not attempted and
+    // failed, not attempted and skipped per record. The spec's "no ArcGIS
+    // traffic" check is about the wire, so the call is never made.
+    if (syncEsriOn()) {
+      syncStoredData();
+      lastAction = lastSyncStatus;
+    }
+    if (syncEcosyncOn()) ecosyncResume = true;
+  }
+
+  // The EcoSync upload runs in slices, one per pass of loop(), so a backlog of
+  // a thousand records no longer holds the trigger, the GPS poll or the
+  // dashboard for the duration. ecosyncResume is set by syncEcosyncData itself
+  // while there is more to send, which makes the loop the thing that decides
+  // when to come back rather than the upload deciding when to let go.
+  // Act on the backoff. Nothing read ecosyncNextAttemptMs before this, which
+  // is why a failed sync needed a human. Only with something actually waiting
+  // and a network to send it over - and never after an auth failure, which
+  // sets no next attempt because retrying a refused key is pointless.
+  // Not while the trigger is live. An unattended retry can hold the loop for
+  // the length of a handshake, and a 20 s hold in the middle of a run is the
+  // unit going deaf at the worst possible moment - the press queue would
+  // catch the presses but the operator would be spraying at a dead screen.
+  // Retries wait for the safety to go back on, which is where syncing happens
+  // anyway.
+  if (!ecosyncResume && syncEcosyncOn() && ecosyncNextAttemptMs && !systemArmed &&
+      (long)(millis() - ecosyncNextAttemptMs) >= 0 &&
+      WiFi.status() == WL_CONNECTED &&
+      (unsyncedPoints || unsyncedSurveys || unsyncedPolygons ||
+       unsyncedLines  || unsyncedTrack)) {
+    ecosyncNextAttemptMs = 0;
+    ecosyncResume = true;
+  }
+
+  if (ecosyncResume && syncEcosyncOn()) {
+    ecosyncResume = false;
+    syncEcosyncData();
+    lastAction = ecosyncStatus;
+    // Lists refresh AFTER the upload is completely finished, never between
+    // slices - refreshing mid-backlog would be the stall by another name.
+    if (!ecosyncResume && listsNeedRefresh) {
+      listsNeedRefresh = false;
+      Serial.println("ecosync: list version changed - refreshing");
+      fetchEcosyncLists();
+    }
   }
 
   unsigned long currentMillis = millis();
@@ -4582,8 +8451,21 @@ void loop() {
     if (currentMillis - triggerHighSince >= triggerReleaseSettleMs) {
       triggerSeenReleased = true;
     }
+    // A genuine release clears the stuck warning on its own. No acknowledging,
+    // no reboot - an intermittent fault that has let go should stop shouting.
+    triggerLowSince = 0;
+    triggerStuck    = false;
   } else {
     triggerHighSince = 0;      // any dip restarts the settle timer
+    if (triggerLowSince == 0) {
+      triggerLowSince = currentMillis;
+    } else if (!triggerStuck && loggingMode == "POINT" &&
+               currentMillis - triggerLowSince > TRIGGER_STUCK_MS) {
+      triggerStuck = true;
+      Serial.println("TRIGGER LINE STUCK LOW for " +
+                     String((currentMillis - triggerLowSince) / 1000) +
+                     "s - pad or wiring. Nothing will log until it releases.");
+    }
   }
   bool triggerFired   = false;
 
@@ -4594,37 +8476,159 @@ void loop() {
   // is correct no matter how long the loop took to get here - being late only
   // logs the point late.
   unsigned long heldMs    = 0;
+  unsigned long pressEnd  = 0;      // when the closure finished, for the lockout
   bool          havePress = false;
-  if (readTriggerRaw == HIGH) {
-    portENTER_CRITICAL(&triggerMux);
-    if (isrFirstLow != 0 &&
-        (currentMillis - isrLastEdge) >= triggerReleaseSettleMs) {
-      heldMs      = isrLastEdge - isrFirstLow;   // first contact to last release bounce
-      isrFirstLow = 0;
-      havePress   = true;
-    }
-    portEXIT_CRITICAL(&triggerMux);
+
+  // Queued presses first. These are closures the ISR saw finish while the loop
+  // was somewhere else, and they are drained ONE PER PASS on purpose:
+  // everything downstream - the safety gate, the GPS gate, de-duplication,
+  // polygon and line start/end, the counters - is written to handle a single
+  // press and is left exactly as it was. The loop runs in single-digit
+  // milliseconds when it is not syncing, so a queue of six drains in well
+  // under a tenth of a second.
+  portENTER_CRITICAL(&triggerMux);
+  if (pressQHead != pressQTail) {
+    unsigned long a = pressQFirst[pressQHead];
+    unsigned long b = pressQLast [pressQHead];
+    pressQHead = (uint8_t)((pressQHead + 1) % PRESS_QUEUE_LEN);
+    heldMs     = b - a;
+    pressEnd   = b;
+    havePress  = true;
+  } else if (readTriggerRaw == HIGH && isrFirstLow != 0 &&
+             (currentMillis - isrLastEdge) >= triggerReleaseSettleMs) {
+    // The closure still in progress, settled: unchanged behaviour.
+    heldMs      = isrLastEdge - isrFirstLow;   // first contact to last release bounce
+    pressEnd    = isrLastEdge;
+    isrFirstLow = 0;
+    havePress   = true;
   }
+  portEXIT_CRITICAL(&triggerMux);
 
   // triggerSeenReleased is still the boot guard: a pad resting closed at
   // power-on must not log a point before anyone has touched it.
   if (havePress && triggerSeenReleased) {
-    if (heldMs >= triggerHoldMs) {
-      if (currentMillis - lastAcceptedPress > triggerDebounceDelay) {
-        lastAcceptedPress = currentMillis;
+    // An upper bound, which there never was one of.
+    //
+    // A stuck line that finally lets go completes a "press" that has been held
+    // for minutes, and heldMs >= triggerHoldMs was happily true for it - so a
+    // fault logged a weed. On 003 that showed up as the dashboard LOG POINT
+    // button appearing to log two points: one was the operator, the other was
+    // the pad releasing.
+    //
+    // Same 20 s threshold the stuck banner uses, so the two always agree.
+    // Holding the trigger while working a single bush is unaffected: under 20 s
+    // still logs exactly one point, as before. Only POINT mode is bounded -
+    // POLYGON and LINE use the press to start and end a shape and a long hold
+    // there is the operator doing their job.
+    if (loggingMode == "POINT" && heldMs > TRIGGER_STUCK_MS) {
+      triggerTooBrief++;        // counted as a refusal, because it is one
+      lastAction = "Pad held " + String(heldMs / 1000) +
+                   " s - ignored as a stuck pad, not a press";
+      Serial.println("Trigger ignored: held " + String(heldMs) +
+                     "ms - longer than a press can be, treating as stuck.");
+      logEvent("press_stuck", "held " + String(heldMs) + "ms");
+    }
+    else if (heldMs >= triggerHoldMs) {
+      // The lockout is measured between the PRESSES, not between the passes of
+      // loop() that happened to notice them.
+      //
+      // It used to compare currentMillis with lastAcceptedPress, which is the
+      // same thing only while the loop is keeping up. Drain two queued presses
+      // on consecutive passes and they are milliseconds apart by that measure,
+      // however far apart the operator's hands were - so the second was
+      // refused as a double-tap.
+      //
+      // END to END, not end to start. The old comparison was effectively
+      // end-to-end, because the pass that noticed a press ran just after it
+      // finished, and a simulation of this change measuring end-to-START
+      // refused every second press at three presses a second - which is an
+      // ordinary rate working along a fence line. Same quantity as before,
+      // taken from the closure's own clock instead of the loop's.
+      //
+      // pressEnd <= lastAcceptedPress means this closure finished before one
+      // already accepted, which a queued press can do if the dashboard button
+      // was used while it sat in the queue. Refusing is the conservative
+      // direction: better one press declined than a duplicate record.
+      if (pressEnd > lastAcceptedPress &&
+          pressEnd - lastAcceptedPress > triggerDebounceDelay) {
+        lastAcceptedPress = pressEnd;
         triggerFired      = true;
         triggerAccepted++;
+        unsigned long lag = (currentMillis > pressEnd) ? currentMillis - pressEnd : 0;
         Serial.println("TRIGGER ACCEPTED #" + String(triggerAccepted) +
-                       "  (held " + String(heldMs) + "ms)");
+                       "  (held " + String(heldMs) + "ms" +
+                       (lag > 500 ? ", logged " + String(lag) + "ms late" : "") + ")");
+        // A press logged seconds after it happened gets the position the unit
+        // has NOW, not the one it had then. Worth knowing about: it is the one
+        // way a queued press is worse than a prompt one.
+        if (lag > 1500) {
+          logEvent("press_late", "held " + String(heldMs) + "ms, logged " +
+                                 String(lag) + "ms late");
+        }
       } else {
         triggerRefused++;
+        // Also on screen. A refusal the operator cannot see is the operator
+        // concluding the unit is broken - see the note below.
+        lastAction = "Second press too soon - " +
+                     String(triggerDebounceDelay) + " ms lockout";
         Serial.println("Trigger press ignored: within the " +
                        String(triggerDebounceDelay) + "ms lockout");
       }
     } else {
       triggerTooBrief++;
+      // THE MESSAGE THAT WAS MISSING.
+      //
+      // This branch used to increment a counter and print to serial, nothing
+      // more. On 003 that meant 22 consecutive refused presses while the
+      // dashboard said "System Armed! Ready." and Last Action never changed -
+      // the one fault actually occurring was the only one invisible from the
+      // field. It cost two days, and the Field Card documented a message that
+      // did not exist.
+      //
+      // The measured duration is included on purpose: it turns setting the
+      // threshold from guesswork into reading the number the pad reports.
+      lastAction = "Press too brief: " + String(heldMs) + " ms, needs " +
+                   String(triggerHoldMs) + " ms";
       Serial.println("Trigger ignored: held " + String(heldMs) +
                      "ms, needs " + String(triggerHoldMs) + "ms");
+      // On the card as well. A run of these is the signature of the GPIO 14
+      // joint letting go, and it is the one fault that has repeatedly been
+      // discovered the next morning rather than at the time.
+      //
+      // Rate-limited to one entry every 5 s, carrying the running total. A
+      // chattering line can refuse presses faster than the card can be
+      // written, and an unthrottled append here would turn the diagnostic into
+      // the stall - which is the exact mistake this build exists to fix.
+      if (millis() - lastBriefLogMs > 5000) {
+        lastBriefLogMs = millis();
+        logEvent("press_brief", "held " + String(heldMs) + "ms, needs " +
+                                String(triggerHoldMs) + "ms, brief total " +
+                                String(triggerTooBrief));
+      }
+    }
+  }
+
+  // A press raised from the dashboard.
+  //
+  // Handled here, beside the hardware press, so everything downstream treats
+  // the two identically - safety, GPS gate, de-duplication, polygon and line
+  // start/end, session counters, the lot.
+  //
+  // It deliberately skips havePress and triggerSeenReleased, because both
+  // require the pin to go HIGH and the entire reason this exists is that it
+  // will not. The debounce IS shared: a double-tap on a phone deserves the
+  // same lockout as a bouncing pad.
+  if (webTriggerPending) {
+    webTriggerPending = false;
+    if (currentMillis - lastAcceptedPress > triggerDebounceDelay) {
+      lastAcceptedPress = currentMillis;
+      triggerFired      = true;
+      triggerAccepted++;
+      Serial.println("TRIGGER ACCEPTED #" + String(triggerAccepted) + "  (dashboard)");
+    } else {
+      triggerRefused++;
+      Serial.println("Dashboard press ignored: within the " +
+                     String(triggerDebounceDelay) + "ms lockout");
     }
   }
 
@@ -4900,6 +8904,37 @@ void loop() {
 
   loopLastMs = millis() - loopStart;
   if (loopLastMs > loopMaxMs) loopMaxMs = loopLastMs;
+
+  // --- The stall detector ---------------------------------------------------
+  //
+  // loopMaxMs has been on the dashboard for a while, but it is a high-water
+  // mark with no time and no cause attached: by the time anybody reads it, it
+  // says only that something once took five seconds. This records WHEN, and
+  // what the pass was doing, so a slow afternoon can be read back as a list.
+  //
+  // Rate-limited to one entry every 10 s. Without that, a genuinely sick unit
+  // would write an event per pass and the logging would become the fault.
+  if (loopLastMs > LOOP_STALL_MS && millis() - lastStallLogMs > 10000) {
+    lastStallLogMs = millis();
+    logEvent("loop_stall", String(loopLastMs) + "ms, max " + String(loopMaxMs) +
+                           "ms, mode " + loggingMode +
+                           ", armed " + String(systemArmed ? "y" : "n") +
+                           ", queued " + String((uint8_t)((pressQTail - pressQHead +
+                                                PRESS_QUEUE_LEN) % PRESS_QUEUE_LEN)));
+  }
+
+  // The queue overflowing means presses were genuinely lost - sixteen of them
+  // banked and still no pass of the loop. Reported once per occurrence rather
+  // than once per press, and surfaced on the dashboard too: this is the only
+  // condition in the trigger path that loses data outright.
+  if (pressQDropped != pressQDroppedSeen) {
+    unsigned long lost = pressQDropped - pressQDroppedSeen;
+    pressQDroppedSeen = pressQDropped;
+    lastAction = String(lost) + " press(es) LOST - unit was busy too long";
+    Serial.println("TRIGGER QUEUE FULL: " + String(lost) + " press(es) dropped.");
+    logEvent("press_dropped", String(lost) + " lost, " +
+                              String(pressQDropped) + " total");
+  }
 
   delay(5);
 }

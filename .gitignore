@@ -106,3 +106,16 @@ tools/serial_logs/
 
 # Stray serial dumps saved by hand into the repo root.
 Trigger pin*.txt
+
+# ---------- Offline basemap data ----------
+# ArcGIS exports clipped to an LGA, and the files make_basemap.py builds from
+# them. Operational data, routinely tens of MB, and rebuildable from the source
+# layer whenever it is needed - none of which belongs in a code repository.
+#
+# The extension patterns matter more than the folder one. A folder rule only
+# helps while every export lands in the right place, and the one that does not
+# is always the one saved in a hurry. Git history is permanent: a 40 MB export
+# committed once is in every clone forever, including after it is deleted.
+basemap/
+*.geojson
+*.geojson.gz

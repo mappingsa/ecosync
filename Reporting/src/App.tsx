@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { CONFIG } from "./config";
-import { currentSession, signIn, signOut } from "./data/auth";
+import { signOut } from "./data/auth";
 import { ArcGISSource } from "./data/arcgis";
-import { PlatformSource } from "./data/platform";
-import { platformSession, platformSignOut, platformToken, platformUserId, takeRecoveryLink } from "./data/platformAuth";
+import { PlatformSource, type OrgInfo } from "./data/platform";
+import { FieldSource } from "./data/fieldSource";
+import { isOffline } from "./data/offline";
+import { platformSession, platformSignOut, platformToken, platformUserId, takeAuthLink } from "./data/platformAuth";
 import type { Attributes, Backend, DataSource, Feature, Job, Lookups, Session } from "./data/types";
 import { accuracy, attr, bounds, canonicalJob, dayWindow, forJob, jobsIn, normJob, sameJob, summarise } from "./report/stats";
 import { colourKey, colourMap } from "./report/colours";
@@ -12,7 +14,11 @@ import { JobSheet } from "./components/JobSheet";
 import { issueReport } from "./components/issueReport";
 import { NewPassword, SignIn } from "./components/SignIn";
 import { Workspace } from "./workspace/Workspace";
-import { TopBar } from "./ui/TopBar";
+import { Team } from "./team/Team";
+import { TopBar, type Tab } from "./ui/TopBar";
+import { Projects } from "./projects/Projects";
+import { ShareMaps, type ShareDraft } from "./share/ShareMaps";
+import { Jobs } from "./jobs/Jobs";
 import { useTheme } from "./ui/theme";
 
 const BACKEND_KEY = "ecosync.backend"; // the data source chosen last on this device
@@ -37,33 +43,53 @@ export default function App() {
   const [job, setJob] = useState("");
   const [busy, setBusy] = useState(false);
   const [lookups, setLookups] = useState<Lookups | null>(null);
-  const [needPassword, setNeedPassword] = useState(false);
-  const [tab, setTab] = useState<"report" | "map">("report");
+  const [needPassword, setNeedPassword] = useState<"recovery" | "invite" | null>(null);
+  const [tab, setTab] = useState<Tab>("report");
+  const [isOwner, setIsOwner] = useState(false);
+  const [canShare, setCanShare] = useState(false); // owners and editors
+  const [limited, setLimited] = useState(false); // limited to projects (030): the Map only
+  const [shareDraft, setShareDraft] = useState<ShareDraft | null>(null);
+  const [org, setOrg] = useState<OrgInfo | null>(null);
   const [theme, toggleTheme] = useTheme();
-  const backend: Backend = session?.backend ?? "arcgis";
+  const backend: Backend = session?.backend ?? "platform";
   // One data source per sign-in, so it can remember table locations between screens.
   const source = useMemo<DataSource | null>(() => {
     if (!session) return null;
-    return session.backend === "platform" ? new PlatformSource(platformToken, platformUserId()) : new ArcGISSource(session.token);
+    // FieldSource: the platform, plus working with no signal in the field
+    return session.backend === "platform" ? new FieldSource(platformToken, platformUserId()) : new ArcGISSource(session.token);
   }, [session]);
 
+  // owners get the Team page
   useEffect(() => {
-    if (takeRecoveryLink()) {
-      setNeedPassword(true); // came from a password-reset email
+    setIsOwner(false);
+    setCanShare(false);
+    setLimited(false);
+    setOrg(null);
+    if (source instanceof PlatformSource) {
+      Promise.all([source.myRole(), source.myProjectLimit()]).then(([r, lim]) => {
+        // someone limited to projects (e.g. a contractor) gets the Map and nothing else
+        setLimited(!!lim);
+        setIsOwner(r === "owner" && !lim);
+        setCanShare((r === "owner" || r === "editor") && !lim);
+        if (lim) setTab("map");
+      }, () => undefined);
+      source.myOrg().then(setOrg, () => undefined);
+    }
+  }, [source]);
+
+  useEffect(() => {
+    const link = takeAuthLink();
+    if (link) {
+      setNeedPassword(link); // came from a password-reset or invite email
       return;
     }
-    const pref = localStorage.getItem(BACKEND_KEY);
-    currentSession().then(
-      (arc) => setSession(pref === "platform" ? platformSession() ?? arc : arc),
-      (e) => {
-        setError(String(e.message ?? e));
-        if (pref === "platform") setSession(platformSession());
-      },
-    );
+    // Everyone signs in to the EcoSync database (the ArcGIS sign-in has been retired)
+    localStorage.setItem(BACKEND_KEY, "platform");
+    setSession(platformSession());
   }, []);
 
   const choose = (s: Session) => {
-    localStorage.setItem(BACKEND_KEY, s.backend ?? "arcgis");
+    localStorage.setItem(BACKEND_KEY, s.backend ?? "platform");
     setLookups(null);
     setDay(null);
     setError(null);
@@ -73,7 +99,7 @@ export default function App() {
   // Jobs, Targets, Clients and Lists: read once per sign-in, and again on "Reload tables".
   const loadLookups = () => {
     if (!source) return;
-    source.lookups().then(setLookups, (e) => setError(`Lookup tables: ${e.message ?? e}`));
+    source.lookups().then(setLookups, (e) => { if (!isOffline(e)) setError(`Lookup tables: ${e.message ?? e}`); });
   };
   useEffect(loadLookups, [source]);
 
@@ -123,19 +149,12 @@ export default function App() {
   }, [day, job, lookups]);
 
   if (needPassword) {
-    return <NewPassword onDone={(s) => { setNeedPassword(false); choose(s); }} />;
+    return <NewPassword welcome={needPassword === "invite"} onDone={(s) => { setNeedPassword(null); choose(s); }} />;
   }
 
   if (!session) {
     return (
-      <SignIn
-        error={error}
-        onArcGIS={() => {
-          localStorage.setItem(BACKEND_KEY, "arcgis");
-          signIn().catch((e) => setError(String(e)));
-        }}
-        onPlatform={choose}
-      />
+      <SignIn error={error} onPlatform={choose} />
     );
   }
 
@@ -147,13 +166,21 @@ export default function App() {
     setDay(null);
   };
 
-  const mapTab = tab === "map" && source instanceof PlatformSource;
+  const mapTab = (tab === "map" || limited) && source instanceof PlatformSource;
+  const teamTab = tab === "team" && source instanceof PlatformSource && isOwner;
+  const sharesTab = tab === "shares" && source instanceof PlatformSource && canShare;
+  const jobsTab = tab === "jobs" && source instanceof PlatformSource && canShare;
+  const projectsTab = tab === "projects" && source instanceof PlatformSource && canShare;
 
   return (
     <div className="app">
       <TopBar
-        tab={mapTab ? "map" : "report"}
+        tab={teamTab ? "team" : sharesTab ? "shares" : jobsTab ? "jobs" : projectsTab ? "projects" : mapTab ? "map" : "report"}
         onTab={source instanceof PlatformSource ? setTab : null}
+        showTeam={isOwner}
+        showShares={canShare}
+        mapOnly={limited}
+        org={org}
         theme={theme}
         onTheme={toggleTheme}
         backend={backend}
@@ -161,7 +188,11 @@ export default function App() {
         onSignOut={signOutNow}
       />
 
-      {mapTab ? <Workspace source={source} lookups={lookups} /> : <main className="page"><div className="page-inner">
+      {teamTab ? <Team source={source as PlatformSource} me={platformUserId()} org={org} onOrgChange={setOrg} />
+        : jobsTab ? <Jobs source={source as PlatformSource} onChanged={loadLookups} />
+        : projectsTab ? <Projects source={source as PlatformSource} isOwner={isOwner} />
+        : sharesTab ? <ShareMaps source={source as PlatformSource} draft={shareDraft} onDraftUsed={() => setShareDraft(null)} />
+        : mapTab ? <Workspace source={source} lookups={lookups} org={org} onShare={canShare ? (d) => { setShareDraft(d); setTab("shares"); } : undefined} /> : <main className="page"><div className="page-inner">
 
       <div className="page-head">
         <h1>Spray report</h1>

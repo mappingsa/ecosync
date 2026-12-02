@@ -1,0 +1,7 @@
+Build : 20261202-e-cpu-on-advanced
+Date  : Tue 01/12/2026 18:57:43.03
+Port  : COM9
+FQBN  : esp32:esp32:esp32thing_plus_c:UploadSpeed=115200
+
+Put this exact build back without recompiling:
+  arduino-cli upload --fqbn esp32:esp32:esp32thing_plus_c:UploadSpeed=115200 --port COM9 --input-dir "releases\20261202-e-cpu-on-advanced"
